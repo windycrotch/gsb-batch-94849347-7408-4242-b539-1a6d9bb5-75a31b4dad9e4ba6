@@ -107,6 +107,12 @@ func main() {
 		httpUploader,
 		s3Uploader)
 
+	// Report publishing failures as soon as they happen, so long running
+	// processes do not silently lose chunks while the stream is still alive.
+	mg.OnPublishError = func(err error) {
+		log.Error("Publishing error (chunk / manifest not available at the origin): ", err)
+	}
+
 	// Create the requested input reader
 	var r *bufio.Reader = nil
 	if *inputType == 2 {
@@ -134,7 +140,10 @@ func main() {
 			// Detected EOF
 			// Closing
 			log.Info("Closing process detected EOF")
-			mg.Close()
+			if errClose := mg.Close(); errClose != nil {
+				log.Error("Error closing the segmenter, some chunks or the manifest could not be published: ", errClose)
+				os.Exit(1)
+			}
 
 			break
 		}

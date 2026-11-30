@@ -3,7 +3,7 @@ package s3uploader
 import (
 	"bytes"
 	"context"
-	"os"
+	"io/ioutil"
 	"strings"
 	"time"
 
@@ -74,17 +74,11 @@ func New(log *logrus.Logger, s3Bucket string, s3Region string, s3UploadTimeOutMs
 
 // UploadLocalFile Uploads a file from the filesystem
 func (s *S3Uploader) UploadLocalFile(localFilename string, dstPathFile string, headers map[string]string) error {
-	f, errOpen := os.Open(localFilename)
-	if errOpen != nil {
+	buffer, errRead := ioutil.ReadFile(localFilename)
+	if errRead != nil {
 		s.Log.Error("ERROR reading  ", localFilename, "(", s.S3Bucket, "/", dstPathFile, ")")
-		return errOpen
+		return errRead
 	}
-	defer f.Close()
-
-	fileInfo, _ := f.Stat()
-	var size int64 = fileInfo.Size()
-	buffer := make([]byte, size)
-	f.Read(buffer)
 
 	return s.UploadData(buffer, dstPathFile, headers)
 }
@@ -130,16 +124,15 @@ func (s *S3Uploader) UploadData(buffer []byte, dstPathFile string, headers map[s
 	// timeout expires.
 	_, s3Err := s.S3Session.PutObjectWithContext(ctx, &s3Obj)
 	if s3Err != nil {
-		awsErr, ok := s3Err.(awserr.Error)
-		if ok && awsErr.Code() == request.CanceledErrorCode {
+		if awsErr, ok := s3Err.(awserr.Error); ok && awsErr.Code() == request.CanceledErrorCode {
 			// If the SDK can determine the request or retry delay was canceled
 			// by a context the CanceledErrorCode error code will be returned.
 			s.Log.Error("Error timeout uploading to ", s.S3Bucket, "/", dstPathFile, ". Err: ", awsErr)
 		} else {
 			// Final error
-			s.Log.Error("Error uploading to ", s.S3Bucket, "/", dstPathFile, ". Err: ", awsErr)
+			s.Log.Error("Error uploading to ", s.S3Bucket, "/", dstPathFile, ". Err: ", s3Err)
 		}
-		ret = awsErr
+		ret = s3Err
 	}
 	return ret
 }

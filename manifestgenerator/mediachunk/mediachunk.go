@@ -56,6 +56,7 @@ type Options struct {
 type Chunk struct {
 	// Used by HTTP chunked based
 	httpWriteChan chan<- []byte
+	httpWriteDone <-chan error
 
 	// Used by file chunk write
 	fileWriter     *bufio.Writer
@@ -79,7 +80,11 @@ type Chunk struct {
 
 // New Creates a chunk instance
 func New(index uint64, options Options) Chunk {
-	c := Chunk{nil, nil, nil, options, index, "", "", "", 0, time.Now().UnixNano()}
+	c := Chunk{
+		options:   options,
+		index:     index,
+		createdAt: time.Now().UnixNano(),
+	}
 
 	c.filename = c.createFilename(options.BasePath, options.ChunkBaseFilename, index, options.FileNumberLength, options.FileExtension, "")
 	if options.GhostPrefix != "" {
@@ -137,7 +142,7 @@ func (c *Chunk) initializeChunkFile() error {
 }
 
 func (c *Chunk) initializeChunkHTTPChunkedTransfer() error {
-	c.httpWriteChan = c.options.HTTPUploader.UploadChunkedTransfer(c.filename, c.getChunkHeaders(-1))
+	c.httpWriteChan, c.httpWriteDone = c.options.HTTPUploader.UploadChunkedTransfer(c.filename, c.getChunkHeaders(-1))
 
 	return nil
 }
@@ -169,18 +174,20 @@ func (c *Chunk) closeChunkFile() {
 	}
 }
 
-func (c *Chunk) closeChunkTmpFileExternal(outputType OutputTypes, durationS float64) {
+func (c *Chunk) closeChunkTmpFileExternal(outputType OutputTypes, durationS float64) error {
 	if c.fileWriter != nil {
 		c.fileDescriptor.Sync()
 		c.fileDescriptor.Close()
 	}
 
+	var ret error = nil
+
 	if c.tmpFilename != "" {
 		h := c.getChunkHeaders(durationS)
 		if outputType == ChunkOutputModeS3 {
-			c.options.S3Uploader.UploadLocalFile(c.tmpFilename, c.filename, h)
+			ret = c.options.S3Uploader.UploadLocalFile(c.tmpFilename, c.filename, h)
 		} else {
-			c.options.HTTPUploader.UploadLocalFile(c.tmpFilename, c.filename, h)
+			ret = c.options.HTTPUploader.UploadLocalFile(c.tmpFilename, c.filename, h)
 		}
 	}
 
@@ -189,24 +196,41 @@ func (c *Chunk) closeChunkTmpFileExternal(outputType OutputTypes, durationS floa
 	if exists {
 		os.Remove(c.tmpFilename)
 	}
+
+	return ret
 }
 
-func (c *Chunk) closeChunkHTTPChunkedTransfer() {
+func (c *Chunk) closeChunkHTTPChunkedTransfer() error {
 	if c.httpWriteChan != nil {
 		close(c.httpWriteChan)
+		c.httpWriteChan = nil
 	}
+
+	if c.httpWriteDone != nil {
+		// The chunked transfer is complete once the server accepted the whole
+		// body (and the request finished). We must not report the chunk as
+		// published before that.
+		err := <-c.httpWriteDone
+		c.httpWriteDone = nil
+		return err
+	}
+
+	return nil
 }
 
-//Close Closes chunk
-func (c *Chunk) Close(durationS float64) {
+//Close Closes chunk. It returns an error if the chunk contents could not be
+// completely delivered to its destination, so callers do not publish it.
+func (c *Chunk) Close(durationS float64) error {
 	c.options.Log.Debug("Closing chunk ", c.filename)
 	if c.options.OutputType == ChunkOutputModeFile {
 		c.closeChunkFile()
 	} else if c.options.OutputType == ChunkOutputModeHTTPChunkedTransfer {
-		c.closeChunkHTTPChunkedTransfer()
+		return c.closeChunkHTTPChunkedTransfer()
 	} else if c.options.OutputType == ChunkOutputModeHTTPRegular || c.options.OutputType == ChunkOutputModeS3 {
-		c.closeChunkTmpFileExternal(c.options.OutputType, durationS)
+		return c.closeChunkTmpFileExternal(c.options.OutputType, durationS)
 	}
+
+	return nil
 }
 
 func (c *Chunk) getChunkHeaders(durationS float64) map[string]string {

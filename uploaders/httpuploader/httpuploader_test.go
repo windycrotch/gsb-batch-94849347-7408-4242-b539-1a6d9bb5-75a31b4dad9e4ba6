@@ -214,9 +214,12 @@ func TestUploadChunkedData(t *testing.T) {
 
 	// Create channel
 	h := map[string]string{headerName: headerValue}
-	channel := up.UploadChunkedTransfer(UploadFilePath, h)
+	channel, doneChan := up.UploadChunkedTransfer(UploadFilePath, h)
 	if channel == nil {
 		t.Error("Error creating channel")
+	}
+	if doneChan == nil {
+		t.Error("Error creating done channel")
 	}
 
 	// Upload 2 chunks
@@ -226,4 +229,226 @@ func TestUploadChunkedData(t *testing.T) {
 
 	// Wait to process the data
 	wg.Wait()
+
+	if errDone := <-doneChan; errDone != nil {
+		t.Error("Error uploading chunked data. Err ", errDone)
+	}
+}
+
+func TestUploadDataRetriesEveryAttemptSendsFullBody(t *testing.T) {
+	data := []byte("0123456789ABCDEF")
+	UploadFilePath := "test/retryData.ts"
+
+	var mu sync.Mutex
+	attempts := 0
+	var bodiesReceived [][]byte
+
+	serverHandleTest := func(rw http.ResponseWriter, req *http.Request) {
+		// Always read the full body, whatever the answer is
+		buf, errReadReq := ioutil.ReadAll(req.Body)
+		if errReadReq != nil {
+			t.Error("Error reading the sent body. Err: ", errReadReq)
+		}
+
+		mu.Lock()
+		attempts++
+		bodiesReceived = append(bodiesReceived, buf)
+		current := attempts
+		mu.Unlock()
+
+		if current <= 3 {
+			// Ask the client to retry
+			rw.WriteHeader(http.StatusServiceUnavailable)
+			rw.Write([]byte(`busy`))
+			return
+		}
+
+		rw.Write([]byte(`OK`))
+	}
+	server := httptest.NewServer(http.HandlerFunc(serverHandleTest))
+	defer server.Close()
+
+	u, errURL := url.Parse(server.URL)
+	if errURL != nil {
+		t.Error("Error parsing test server URL. Err ", errURL)
+	}
+	up := New(nil, false, u.Scheme, u.Host, 5, 1)
+
+	errUpload := up.UploadData(data, UploadFilePath, nil)
+	if errUpload != nil {
+		t.Error("Error uploading data after retries. Err ", errUpload)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if attempts != 4 {
+		t.Errorf("Wrong number of attempts, got: %d, want: %d.", attempts, 4)
+	}
+	for i, body := range bodiesReceived {
+		if !testBinary(body, data) {
+			t.Errorf("Attempt %d did not send the full body, got: %d (bytes), want: %d (bytes).", i+1, len(body), len(data))
+		}
+	}
+}
+
+func TestUploadLocalFileRetriesEveryAttemptSendsFullBody(t *testing.T) {
+	testFilePath := "../../fixture/testSmall.ts"
+	UploadFilePath := "test/retrySmall.ts"
+
+	expectedData, errRead := ioutil.ReadFile(testFilePath)
+	if errRead != nil {
+		t.Fatal("Error reading the local expected result file. Err: ", errRead)
+	}
+
+	var mu sync.Mutex
+	attempts := 0
+	var bodiesReceived [][]byte
+
+	serverHandleTest := func(rw http.ResponseWriter, req *http.Request) {
+		buf, errReadReq := ioutil.ReadAll(req.Body)
+		if errReadReq != nil {
+			t.Error("Error reading the sent body. Err: ", errReadReq)
+		}
+
+		mu.Lock()
+		attempts++
+		bodiesReceived = append(bodiesReceived, buf)
+		current := attempts
+		mu.Unlock()
+
+		if current <= 2 {
+			rw.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+
+		rw.Write([]byte(`OK`))
+	}
+	server := httptest.NewServer(http.HandlerFunc(serverHandleTest))
+	defer server.Close()
+
+	u, errURL := url.Parse(server.URL)
+	if errURL != nil {
+		t.Error("Error parsing test server URL. Err ", errURL)
+	}
+	up := New(nil, false, u.Scheme, u.Host, 5, 1)
+
+	errUpload := up.UploadLocalFile(testFilePath, UploadFilePath, nil)
+	if errUpload != nil {
+		t.Error("Error uploading localfile after retries. Err ", errUpload)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if attempts != 3 {
+		t.Errorf("Wrong number of attempts, got: %d, want: %d.", attempts, 3)
+	}
+	for i, body := range bodiesReceived {
+		if !testBinary(body, expectedData) {
+			t.Errorf("Attempt %d did not send the full body, got: %d (bytes), want: %d (bytes).", i+1, len(body), len(expectedData))
+		}
+	}
+}
+
+func TestUploadDataRetriesExhaustedReturnsError(t *testing.T) {
+	data := []byte("ABCDE")
+	UploadFilePath := "test/alwaysBusy.ts"
+
+	var mu sync.Mutex
+	attempts := 0
+
+	serverHandleTest := func(rw http.ResponseWriter, req *http.Request) {
+		ioutil.ReadAll(req.Body)
+		mu.Lock()
+		attempts++
+		mu.Unlock()
+		rw.WriteHeader(http.StatusServiceUnavailable)
+	}
+	server := httptest.NewServer(http.HandlerFunc(serverHandleTest))
+	defer server.Close()
+
+	u, errURL := url.Parse(server.URL)
+	if errURL != nil {
+		t.Error("Error parsing test server URL. Err ", errURL)
+	}
+	up := New(nil, false, u.Scheme, u.Host, 3, 1)
+
+	errUpload := up.UploadData(data, UploadFilePath, nil)
+	if errUpload == nil {
+		t.Error("Expected an error when retries are exhausted, got nil")
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if attempts != 3 {
+		t.Errorf("Wrong number of attempts, got: %d, want: %d.", attempts, 3)
+	}
+}
+
+func TestUploadDataNotRetryableServerErrorReturnsError(t *testing.T) {
+	data := []byte("ABCDE")
+	UploadFilePath := "test/serverError.ts"
+
+	var mu sync.Mutex
+	attempts := 0
+
+	serverHandleTest := func(rw http.ResponseWriter, req *http.Request) {
+		ioutil.ReadAll(req.Body)
+		mu.Lock()
+		attempts++
+		mu.Unlock()
+		rw.WriteHeader(http.StatusInternalServerError)
+	}
+	server := httptest.NewServer(http.HandlerFunc(serverHandleTest))
+	defer server.Close()
+
+	u, errURL := url.Parse(server.URL)
+	if errURL != nil {
+		t.Error("Error parsing test server URL. Err ", errURL)
+	}
+	up := New(nil, false, u.Scheme, u.Host, 3, 1)
+
+	errUpload := up.UploadData(data, UploadFilePath, nil)
+	if errUpload == nil {
+		t.Error("Expected an error for a non retryable HTTP error, got nil")
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if attempts != 1 {
+		t.Errorf("Wrong number of attempts, got: %d, want: %d.", attempts, 1)
+	}
+}
+
+func TestUploadLocalFileMissingFileReturnsError(t *testing.T) {
+	up := New(nil, false, "http", "localhost:1", 3, 1)
+
+	errUpload := up.UploadLocalFile("../../fixture/doesNotExist.ts", "test/whatever.ts", nil)
+	if errUpload == nil {
+		t.Error("Expected an error uploading a missing file, got nil")
+	}
+}
+
+func TestUploadChunkedTransferServerErrorIsReported(t *testing.T) {
+	UploadFilePath := "test/chunkedServerError.ts"
+
+	serverHandleTest := func(rw http.ResponseWriter, req *http.Request) {
+		ioutil.ReadAll(req.Body)
+		rw.WriteHeader(http.StatusServiceUnavailable)
+	}
+	server := httptest.NewServer(http.HandlerFunc(serverHandleTest))
+	defer server.Close()
+
+	u, errURL := url.Parse(server.URL)
+	if errURL != nil {
+		t.Error("Error parsing test server URL. Err ", errURL)
+	}
+	up := New(nil, false, u.Scheme, u.Host, 3, 1)
+
+	channel, doneChan := up.UploadChunkedTransfer(UploadFilePath, nil)
+	channel <- []byte("ABCDE")
+	close(channel)
+
+	if errDone := <-doneChan; errDone == nil {
+		t.Error("Expected an error when the chunked transfer gets an HTTP error, got nil")
+	}
 }

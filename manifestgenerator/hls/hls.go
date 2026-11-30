@@ -181,9 +181,6 @@ func (p *Hls) AddChunk(chunkData Chunk, saveChunklist bool) error {
 
 	if p.manifestType == LiveWindow && len(p.chunks) > p.slidingWindowSize {
 		//Remove first
-		if p.chunks[0].IsDisco {
-
-		}
 		p.chunks = p.chunks[1:]
 		p.mseq++
 	}
@@ -193,6 +190,20 @@ func (p *Hls) AddChunk(chunkData Chunk, saveChunklist bool) error {
 	}
 
 	return ret
+}
+
+// RemoveChunk Removes a chunk from the chunklist (for instance, a chunk that
+// was announced as growing but could not be completely uploaded). It returns
+// an error if the updated chunklist could not be saved.
+func (p *Hls) RemoveChunk(fileName string) error {
+	for i := range p.chunks {
+		if p.chunks[i].FileName == fileName {
+			p.chunks = append(p.chunks[:i], p.chunks[i+1:]...)
+			return p.saveChunklist()
+		}
+	}
+
+	return nil
 }
 
 // addChunk Adds a new chunk

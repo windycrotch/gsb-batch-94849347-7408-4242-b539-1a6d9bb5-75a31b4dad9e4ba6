@@ -130,6 +130,14 @@ type ManifestGenerator struct {
 
 	//initialChunkCreation Flag tha indicates the first chunk[s] has been created
 	fistChunkCreated bool
+
+	// Errors collected while publishing chunks / manifests. They are returned
+	// by Close, so callers can observe that some data never reached the origin.
+	publishErrors []error
+
+	// OnPublishError, if set, is called as soon as a chunk or the manifest can
+	// not be published, so long running callers can react to it.
+	OnPublishError func(error)
 }
 
 // New Creates a chunklistgenerator instance
@@ -203,6 +211,8 @@ func New(
 			s3Uploader,
 		),
 		false,
+		nil,
+		nil,
 	}
 
 	return mg
@@ -430,15 +440,40 @@ func (mg *ManifestGenerator) addPacketToInitChunk(tableType packetTableTypes) bo
 }
 
 func (mg *ManifestGenerator) hlsClose() {
-	mg.hlsChunklist.CloseManifest(true)
+	err := mg.hlsChunklist.CloseManifest(true)
+	if err != nil {
+		mg.recordPublishError(err)
+	}
 }
 
 func (mg *ManifestGenerator) hlsAddChunk(isGrowing bool, fileName string, durationS float64, isDisco bool) {
 
 	err := mg.hlsChunklist.AddChunk(hls.Chunk{IsGrowing: isGrowing, FileName: fileName, DurationS: durationS, IsDisco: isDisco}, true)
 	if err != nil {
-		mg.options.log.Error("Error generating / saving the chunklists. Err: ", err)
+		mg.recordPublishError(err)
 	}
+}
+
+// recordPublishError keeps track of any error that prevented a chunk or the
+// manifest from being published, so it can be reported to the caller instead
+// of being silently swallowed.
+func (mg *ManifestGenerator) recordPublishError(err error) {
+	if err == nil {
+		return
+	}
+	mg.options.log.Error("Error publishing chunk / manifest. Err: ", err)
+	mg.publishErrors = append(mg.publishErrors, err)
+
+	if mg.OnPublishError != nil {
+		mg.OnPublishError(err)
+	}
+}
+
+// Errors returns the errors collected while publishing chunks and manifests.
+func (mg *ManifestGenerator) Errors() []error {
+	ret := make([]error, len(mg.publishErrors))
+	copy(ret, mg.publishErrors)
+	return ret
 }
 
 func (mg *ManifestGenerator) closeChunk(isInit bool, chunkDurationS float64, isFinalChunk bool) {
@@ -448,14 +483,26 @@ func (mg *ManifestGenerator) closeChunk(isInit bool, chunkDurationS float64, isF
 		if mg.currentChunks != nil && len(mg.currentChunks) > 0 {
 			currentChunk := mg.currentChunks[0]
 
-			currentChunk.Close(chunkDurationS)
-
-			//NO LHLS
-			if mg.options.lhlsAdvancedChunks <= 0 {
-				mg.hlsAddChunk(false, currentChunk.GetFilename(), chunkDurationS, false)
-				if mg.options.manifestType == hls.Vod {
-					if isFinalChunk {
-						mg.hlsClose()
+			// The chunk is only published (added to the manifest) when its
+			// contents have been completely delivered to the destination.
+			errClose := currentChunk.Close(chunkDurationS)
+			if errClose != nil {
+				mg.recordPublishError(errClose)
+				if mg.options.lhlsAdvancedChunks > 0 {
+					// In LHLS the chunk was announced as growing before it was
+					// complete, so it must be removed from the manifest.
+					if errRemove := mg.hlsChunklist.RemoveChunk(currentChunk.GetFilename()); errRemove != nil {
+						mg.recordPublishError(errRemove)
+					}
+				}
+			} else {
+				//NO LHLS
+				if mg.options.lhlsAdvancedChunks <= 0 {
+					mg.hlsAddChunk(false, currentChunk.GetFilename(), chunkDurationS, false)
+					if mg.options.manifestType == hls.Vod {
+						if isFinalChunk {
+							mg.hlsClose()
+						}
 					}
 				}
 			}
@@ -472,12 +519,15 @@ func (mg *ManifestGenerator) closeChunk(isInit bool, chunkDurationS float64, isF
 		}
 	} else {
 		if mg.initChunk != nil {
-			mg.initChunk.Close(-1)
+			errClose := mg.initChunk.Close(-1)
+			if errClose != nil {
+				mg.recordPublishError(errClose)
+			} else {
+				mg.hlsChunklist.SetInitChunk(mg.initChunk.GetFilename())
 
-			mg.hlsChunklist.SetInitChunk(mg.initChunk.GetFilename())
-
-			// We need to update version 7 for map chunks
-			mg.hlsChunklist.SetHlsVersion(7)
+				// We need to update version 7 for map chunks
+				mg.hlsChunklist.SetHlsVersion(7)
+			}
 
 			mg.initChunk = nil
 		}
@@ -579,10 +629,17 @@ func (mg *ManifestGenerator) nextChunk(currentPCRS float64, lastInitialPCRS floa
 	return
 }
 
-// Close Closes manigest processing saving last data and last chunk
-func (mg *ManifestGenerator) Close() {
+// Close Closes manigest processing saving last data and last chunk.
+// It returns an error if any chunk or manifest could not be published.
+func (mg *ManifestGenerator) Close() error {
 	//Generate last chunk
 	mg.nextChunk(mg.lastPCRS, mg.chunkStartTimeS, tspacket.MaxPCRSValue, true)
+
+	if len(mg.publishErrors) > 0 {
+		return fmt.Errorf("%d chunk / manifest publish error(s), first one: %w", len(mg.publishErrors), mg.publishErrors[0])
+	}
+
+	return nil
 }
 
 // AddData current chunk
