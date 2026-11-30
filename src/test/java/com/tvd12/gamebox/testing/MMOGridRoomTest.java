@@ -794,4 +794,100 @@ public class MMOGridRoomTest {
         Asserts.assertEqualsType(e, IllegalArgumentException.class);
         Asserts.assertEquals(e.getMessage(), "cellSize must be greater than 0");
     }
+
+    @Test
+    public void failedMoveKeepsAllListsUnchangedTest() {
+        // given
+        final MMOGridRoom room = newRoom();
+        MMOPlayer player1 = new MMOPlayer("player1");
+        MMOPlayer player2 = new MMOPlayer("player2");
+        room.setPlayerPosition(player1, new Vec3(5, 5, 5));
+        room.setPlayerPosition(player2, new Vec3(15, 5, 5));
+        Set<String> player1Before = new HashSet<>(player1.getNearbyPlayerNames());
+        Set<String> player2Before = new HashSet<>(player2.getNearbyPlayerNames());
+        Vec3 positionBefore = new Vec3(player2.getPosition());
+
+        // when: an illegal move must be rejected
+        Throwable e = Asserts.assertThrows(
+            () -> room.setPlayerPosition(player2, new Vec3(200, 5, 5))
+        );
+
+        // then: no list and no position changed
+        Asserts.assertEqualsType(e, IllegalArgumentException.class);
+        Asserts.assertEquals(player2.getPosition(), positionBefore);
+        Asserts.assertEquals(
+            new HashSet<>(player1.getNearbyPlayerNames()),
+            player1Before
+        );
+        Asserts.assertEquals(
+            new HashSet<>(player2.getNearbyPlayerNames()),
+            player2Before
+        );
+    }
+
+    @Test
+    public void removePlayerClearsBothSidesOfEveryLinkTest() {
+        // given
+        final MMOGridRoom room = newRoom();
+        MMOPlayer center = new MMOPlayer("center");
+        MMOPlayer neighborA = new MMOPlayer("neighborA");
+        MMOPlayer neighborB = new MMOPlayer("neighborB");
+        room.setPlayerPosition(center, new Vec3(10, 10, 10));
+        room.setPlayerPosition(neighborA, new Vec3(15, 10, 10));
+        room.setPlayerPosition(neighborB, new Vec3(5, 10, 10));
+        Asserts.assertTrue(center.getNearbyPlayerNames().contains("neighborA"));
+        Asserts.assertTrue(neighborA.getNearbyPlayerNames().contains("center"));
+
+        // when
+        room.removePlayer(center);
+
+        // then
+        Asserts.assertEquals(center.getNearbyPlayerCount(), 0);
+        Asserts.assertFalse(neighborA.getNearbyPlayerNames().contains("center"));
+        Asserts.assertFalse(neighborB.getNearbyPlayerNames().contains("center"));
+        Asserts.assertFalse(room.getPlayerManager().containsPlayer("center"));
+    }
+
+    @Test
+    public void moveFarAwayConvergesBothListsTest() {
+        // given
+        final MMOGridRoom room = newRoom();
+        MMOPlayer player1 = new MMOPlayer("player1");
+        MMOPlayer player2 = new MMOPlayer("player2");
+        room.setPlayerPosition(player1, new Vec3(10, 10, 10));
+        room.setPlayerPosition(player2, new Vec3(15, 10, 10));
+        Asserts.assertTrue(player1.getNearbyPlayerNames().contains("player2"));
+
+        // when
+        room.setPlayerPosition(player2, new Vec3(95, 95, 95));
+
+        // then
+        Asserts.assertFalse(player1.getNearbyPlayerNames().contains("player2"));
+        Asserts.assertFalse(player2.getNearbyPlayerNames().contains("player1"));
+        Asserts.assertTrue(player1.getNearbyPlayerNames().contains("player1"));
+        Asserts.assertTrue(player2.getNearbyPlayerNames().contains("player2"));
+    }
+
+    @Test
+    public void clearRoomLeavesAllNearbyListsEmptyTest() {
+        // given
+        final MMOGridRoom room = newRoom();
+        List<MMOPlayer> players = new ArrayList<>();
+        for (int i = 0; i < 8; ++i) {
+            MMOPlayer player = new MMOPlayer("player" + i);
+            room.setPlayerPosition(player, new Vec3(i * 5, 10, 10));
+            players.add(player);
+        }
+
+        // when
+        for (MMOPlayer player : players) {
+            room.removePlayer(player);
+        }
+
+        // then
+        Asserts.assertTrue(room.isEmpty());
+        for (MMOPlayer player : players) {
+            Asserts.assertEquals(player.getNearbyPlayerCount(), 0);
+        }
+    }
 }

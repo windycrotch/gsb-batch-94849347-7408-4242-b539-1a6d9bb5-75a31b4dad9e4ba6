@@ -603,4 +603,158 @@ public class MMOUniformGridRoomTest {
             new HashSet<>(Arrays.asList("observer", "item"))
         );
     }
+
+    @Test
+    public void removePlayerNotInGridStillUnlinksNeighborsTest() {
+        // given: a managed player that has been dropped out of the grid out of band
+        MMOUniformGridRoom room = (MMOUniformGridRoom) MMOUniformGridRoom.builder()
+            .distanceOfInterest(10)
+            .maxPlayer(10)
+            .build();
+        MMOPlayer observer = new MMOPlayer("observer");
+        MMOPlayer ghost = new MMOPlayer("ghost");
+        room.setPlayerPosition(observer, new Vec3(0, 0, 0));
+        room.setPlayerPosition(ghost, new Vec3(5, 0, 0));
+        UniformGrid<MMOPlayer> grid = FieldUtil.getFieldValue(room, "grid");
+        grid.remove(ghost);
+        Asserts.assertTrue(room.getPlayerManager().containsPlayer(ghost));
+        Asserts.assertFalse(grid.contains(ghost));
+
+        // when
+        room.removePlayer(ghost);
+
+        // then: the observer must not keep receiving the removed player's state
+        org.testng.Assert.assertEquals(
+            new HashSet<>(observer.getNearbyPlayerNames()),
+            new HashSet<>(Collections.singletonList("observer"))
+        );
+        Asserts.assertEquals(ghost.getNearbyPlayerCount(), 0);
+        Asserts.assertFalse(room.getPlayerManager().containsPlayer(ghost));
+    }
+
+    @Test
+    public void removePlayerNotInGridStillUnlinksNeighborsInTickModeTest() {
+        // given
+        MMOUniformGridRoom room = (MMOUniformGridRoom) MMOUniformGridRoom.builder()
+            .updateNearbyOnTick(true)
+            .distanceOfInterest(10)
+            .maxPlayer(10)
+            .build();
+        MMOPlayer observer = new MMOPlayer("observer");
+        MMOPlayer ghost = new MMOPlayer("ghost");
+        room.setPlayerPosition(observer, new Vec3(0, 0, 0));
+        room.setPlayerPosition(ghost, new Vec3(5, 0, 0));
+        room.update();
+        UniformGrid<MMOPlayer> grid = FieldUtil.getFieldValue(room, "grid");
+        grid.remove(ghost);
+
+        // when
+        room.removePlayer(ghost);
+
+        // then
+        org.testng.Assert.assertEquals(
+            new HashSet<>(observer.getNearbyPlayerNames()),
+            new HashSet<>(Collections.singletonList("observer"))
+        );
+        Asserts.assertEquals(ghost.getNearbyPlayerCount(), 0);
+    }
+
+    @Test
+    public void everyInterestPlayerRefreshedWithinIntervalTicksTest() {
+        // given: hostile names and several interval values must never starve a player
+        for (int interval = 2; interval <= 6; ++interval) {
+            MMOUniformGridRoom room = (MMOUniformGridRoom) MMOUniformGridRoom.builder()
+                .updateNearbyOnTick(true)
+                .nearbyUpdateIntervalTicks(interval)
+                .distanceOfInterest(10)
+                .maxPlayer(1000)
+                .build();
+            int playerCount = 40;
+            List<MMOPlayer> players = new ArrayList<>();
+            for (int i = 0; i < playerCount; ++i) {
+                MMOPlayer player = new MMOPlayer("hash-hostile-" + i);
+                room.setPlayerPosition(player, new Vec3(100 + i, 0, 0));
+                players.add(player);
+            }
+            MMOPlayer marker = new MMOPlayer("marker");
+            room.setPlayerPosition(marker, new Vec3(0, 0, 0));
+
+            // when: a marker visits every player's position; each interest-enabled
+            // player must pick it up within interval ticks after the marker arrives
+            for (int i = 0; i < playerCount; ++i) {
+                MMOPlayer player = players.get(i);
+                room.setPlayerPosition(marker, new Vec3(100 + i, 0, 0));
+                boolean pickedUp = false;
+                for (int tick = 0; tick < interval; ++tick) {
+                    room.update();
+                    if (player.getNearbyPlayerNames().contains("marker")) {
+                        pickedUp = true;
+                        break;
+                    }
+                }
+                org.testng.Assert.assertTrue(
+                    pickedUp,
+                    "player " + player.getName()
+                        + " was not refreshed within " + interval + " ticks"
+                );            }
+        }
+    }
+
+    @Test
+    public void clearRoomLeavesAllNearbyListsEmptyTest() {
+        // given
+        MMOUniformGridRoom room = (MMOUniformGridRoom) MMOUniformGridRoom.builder()
+            .distanceOfInterest(10)
+            .maxPlayer(20)
+            .build();
+        List<MMOPlayer> players = new ArrayList<>();
+        for (int i = 0; i < 8; ++i) {
+            MMOPlayer player = new MMOPlayer("player" + i);
+            room.setPlayerPosition(player, new Vec3(i, 0, 0));
+            players.add(player);
+        }
+
+        // when
+        for (MMOPlayer player : players) {
+            room.removePlayer(player);
+        }
+
+        // then
+        Asserts.assertTrue(room.isEmpty());
+        for (MMOPlayer player : players) {
+            Asserts.assertEquals(player.getNearbyPlayerCount(), 0);
+        }
+    }
+
+    @Test
+    public void moveOutOfRangeConvergesBothListsTest() {
+        // given
+        MMOUniformGridRoom room = (MMOUniformGridRoom) MMOUniformGridRoom.builder()
+            .distanceOfInterest(10)
+            .maxPlayer(10)
+            .build();
+        MMOPlayer player1 = new MMOPlayer("player1");
+        MMOPlayer player2 = new MMOPlayer("player2");
+        MMOPlayer player3 = new MMOPlayer("player3");
+        room.setPlayerPosition(player1, new Vec3(0, 0, 0));
+        room.setPlayerPosition(player2, new Vec3(5, 0, 0));
+        room.setPlayerPosition(player3, new Vec3(8, 0, 0));
+
+        // when: player2 jumps far away, player1 and player3 stay put
+        room.setPlayerPosition(player2, new Vec3(500, 0, 0));
+
+        // then: both sides of every broken link converge
+        org.testng.Assert.assertEquals(
+            new HashSet<>(player1.getNearbyPlayerNames()),
+            new HashSet<>(Arrays.asList("player1", "player3"))
+        );
+        org.testng.Assert.assertEquals(
+            new HashSet<>(player3.getNearbyPlayerNames()),
+            new HashSet<>(Arrays.asList("player1", "player3"))
+        );
+        org.testng.Assert.assertEquals(
+            new HashSet<>(player2.getNearbyPlayerNames()),
+            new HashSet<>(Collections.singletonList("player2"))
+        );
+    }
 }

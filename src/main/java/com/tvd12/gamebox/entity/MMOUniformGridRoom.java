@@ -54,6 +54,14 @@ public class MMOUniformGridRoom extends MMORoom {
                 if (this.grid.contains(mmoPlayer)) {
                     unlinkNearbyPlayers(mmoPlayer);
                     this.grid.remove(mmoPlayer);
+                } else {
+                    // The player is still managed by the room but is no longer in the
+                    // grid (e.g. it was dropped out of band). Its nearby links are still
+                    // live, so they must be detached explicitly, otherwise every player
+                    // that still lists it keeps receiving the removed player's state.
+                    for (MMOPlayer nearbyPlayer : mmoPlayer.getNearbyPlayers()) {
+                        MMOPlayer.unlink(mmoPlayer, nearbyPlayer);
+                    }
                 }
                 mmoPlayer.clearNearByPlayers();
             }

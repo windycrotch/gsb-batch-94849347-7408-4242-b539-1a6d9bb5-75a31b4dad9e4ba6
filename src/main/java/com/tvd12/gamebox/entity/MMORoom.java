@@ -55,6 +55,14 @@ public class MMORoom extends NormalRoom {
         }
 
         synchronized (this) {
+            MMOPlayer mmoPlayer = (MMOPlayer) player;
+            // Detach the removed player from every nearby list immediately, so no player
+            // that stays in the room keeps receiving its state. The reverse direction
+            // (the removed player's own list) is cleared as well.
+            for (MMOPlayer nearbyPlayer : mmoPlayer.getNearbyPlayers()) {
+                nearbyPlayer.removeNearByPlayer(mmoPlayer);
+            }
+            mmoPlayer.clearNearByPlayers();
             super.removePlayer(player);
             if (master == player) {
                 master = (playerManager.isEmpty())
@@ -73,7 +81,13 @@ public class MMORoom extends NormalRoom {
     }
 
     @SuppressWarnings("unchecked")
-    public void update() {
+    public synchronized void update() {
+        // Holding the room monitor for the whole tick makes the player snapshot, the
+        // nearby-list refresh and the handler notification atomic with respect to
+        // external addPlayer/removePlayer/setPlayerPosition calls (which all lock the
+        // same monitor). A player removed during the refresh therefore can never be
+        // written back into any nearby list, and the shared playerBuffer cannot be
+        // observed half-updated.
         playerManager.getPlayerList(playerBuffer);
         try {
             updatePlayers();
