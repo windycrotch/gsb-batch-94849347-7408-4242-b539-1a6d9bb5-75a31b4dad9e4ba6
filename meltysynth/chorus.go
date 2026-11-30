@@ -112,3 +112,17 @@ func (c *chorus) mute() {
 		c.bufferR[t] = 0
 	}
 }
+
+// reset returns the chorus to the state of a freshly created instance,
+// clearing the delay buffers and rewinding the read/write positions so that
+// no pre-reset audio can be read back after a Synthesizer.Reset().
+func (c *chorus) reset() {
+	c.mute()
+
+	c.bufferIndexL = 0
+	c.bufferIndexR = 0
+
+	delayTableLength := len(c.delayTable)
+	c.delayTableIndexL = 0
+	c.delayTableIndexR = delayTableLength / 4
+}

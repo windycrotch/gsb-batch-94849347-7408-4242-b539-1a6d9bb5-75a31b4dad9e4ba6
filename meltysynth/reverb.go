@@ -128,6 +128,34 @@ func (r *reverb) mute() {
 	}
 }
 
+// reset returns the reverb to the state of a freshly created instance.
+//
+// Unlike mute(), which only zeroes the delay buffers, this also clears each
+// filter's internal index and filter store, so no residual tail survives a
+// Synthesizer.Reset().
+func (r *reverb) reset() {
+	for i := 0; i < len(r.cfsL); i++ {
+		r.cfsL[i].reset()
+	}
+
+	for i := 0; i < len(r.cfsR); i++ {
+		r.cfsR[i].reset()
+	}
+
+	for i := 0; i < len(r.apfsL); i++ {
+		r.apfsL[i].reset()
+	}
+
+	for i := 0; i < len(r.apfsR); i++ {
+		r.apfsR[i].reset()
+	}
+
+	r.setWet(initialWet)
+	r.setRoomSize(initialRoom)
+	r.setDamp(initialDamp)
+	r.setWidth(initialWidth)
+}
+
 func scaleTuning(sampleRate int32, tuning int) int {
 	return int(math.Round(float64(sampleRate) / 44100.0 * float64(tuning)))
 }
@@ -241,6 +269,12 @@ func (cf *combFilter) mute() {
 	}
 }
 
+func (cf *combFilter) reset() {
+	cf.mute()
+	cf.bufferIndex = 0
+	cf.filterStore = 0
+}
+
 func (cf *combFilter) process(inputBlock []float32, outputBlock []float32) {
 	bufferLength := len(cf.buffer)
 	outputBlockLength := len(outputBlock)
@@ -313,6 +347,11 @@ func (apf *allPassFilter) mute() {
 	for i := 0; i < bufLen; i++ {
 		apf.buffer[i] = 0
 	}
+}
+
+func (apf *allPassFilter) reset() {
+	apf.mute()
+	apf.bufferIndex = 0
 }
 
 func (apf *allPassFilter) process(block []float32) {

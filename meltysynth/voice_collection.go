@@ -62,12 +62,19 @@ func (vc *voiceCollection) requestNew(region *InstrumentRegion, channel int32) *
 	return candidate
 }
 
-func (vc *voiceCollection) process() {
+// process advances every active voice by one block and returns the number of
+// voices that are still active afterwards.
+//
+// A voice whose process() returns false has either finished its envelope or
+// run past the end of its sample, so it is removed from the active list. The
+// caller must only mix the first (returned) voices: mixing by the count taken
+// before this call would replay stale samples from a previous block.
+func (vc *voiceCollection) process() int32 {
 	var i int32
 
 	for {
 		if i == vc.activeVoiceCount {
-			return
+			return vc.activeVoiceCount
 		}
 
 		if vc.voices[i].process() {
@@ -83,5 +90,16 @@ func (vc *voiceCollection) process() {
 }
 
 func (vc *voiceCollection) clear() {
+	vc.activeVoiceCount = 0
+}
+
+// reset discards all voices and additionally returns every reusable voice,
+// including the ones that are not currently active, to its initial state.
+// This guarantees that a later NoteOn cannot pick up mix-gain smoothing or
+// oscillator state left over from before a Reset.
+func (vc *voiceCollection) reset() {
+	for i := 0; i < len(vc.voices); i++ {
+		vc.voices[i].reset()
+	}
 	vc.activeVoiceCount = 0
 }

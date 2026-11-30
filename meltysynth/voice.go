@@ -138,6 +138,56 @@ func (v *voice) end() {
 	}
 }
 
+// reset returns the voice to its freshly constructed state.
+//
+// In particular this clears the previous/current mix gains and effect sends
+// used for pop-free gain smoothing. Without this, a voice that is reused
+// after a Reset could blend in gain values derived from pre-reset audio.
+func (v *voice) reset() {
+	v.previousMixGainLeft = 0
+	v.previousMixGainRight = 0
+	v.currentMixGainLeft = 0
+	v.currentMixGainRight = 0
+
+	v.previousReverbSend = 0
+	v.previousChorusSend = 0
+	v.currentReverbSend = 0
+	v.currentChorusSend = 0
+
+	v.exclusiveClass = 0
+	v.channel = 0
+	v.key = 0
+	v.velocity = 0
+
+	v.noteGain = 0
+
+	v.cutoff = 0
+	v.resonance = 0
+
+	v.vibLfoToPitch = 0
+	v.modLfoToPitch = 0
+	v.modEnvToPitch = 0
+
+	v.modLfoToCutoff = 0
+	v.modEnvToCutoff = 0
+	v.dynamicCutoff = false
+
+	v.modLfoToVolume = 0
+	v.dynamicVolume = false
+
+	v.instrumentPan = 0
+	v.instrumentReverb = 0
+	v.instrumentChorus = 0
+
+	v.smoothedCutoff = 0
+
+	v.voiceState = voice_Playing
+	v.voiceLength = 0
+
+	v.filter.clearBuffer()
+	zeroFloats(v.block)
+}
+
 func (v *voice) kill() {
 	v.noteGain = 0
 }

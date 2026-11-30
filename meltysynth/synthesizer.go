@@ -2,6 +2,7 @@ package meltysynth
 
 import (
 	"math"
+	"sync"
 )
 
 const (
@@ -10,6 +11,19 @@ const (
 )
 
 type Synthesizer struct {
+	// mutex guards every piece of mutable state owned by the synthesizer.
+	//
+	// Rendering and MIDI events can be driven from different goroutines.
+	// Operations are serialized through this single lock so that a Reset()
+	// forms a clean state boundary: it either happens completely before a
+	// Render() call or completely after it, and MIDI events (NoteOn,
+	// NoteOff, ...) never interleave with an in-flight render block.
+	//
+	// All exported methods acquire it; the actual implementations (lowercase
+	// names) assume it is already held so that public methods can call each
+	// other without deadlocking on a non-reentrant mutex.
+	mutex sync.Mutex
+
 	SoundFont             *SoundFont
 	SampleRate            int32
 	BlockSize             int32
@@ -83,7 +97,7 @@ func NewSynthesizer(sf *SoundFont, settings *SynthesizerSettings) (*Synthesizer,
 	}
 
 	result.channels = make([]*channel, synth_channelCount)
-	for i := int32(0); int(i) < len(result.channels); i++ {
+	for i := int32(0); i < synth_channelCount; i++ {
 		result.channels[i] = newChannel(result, i == synth_percussionChannel)
 	}
 
@@ -115,6 +129,12 @@ func NewSynthesizer(sf *SoundFont, settings *SynthesizerSettings) (*Synthesizer,
 }
 
 func (s *Synthesizer) ProcessMidiMessage(channel int32, command int32, data1 int32, data2 int32) {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	s.processMidiMessage(channel, command, data1, data2)
+}
+
+func (s *Synthesizer) processMidiMessage(channel int32, command int32, data1 int32, data2 int32) {
 	if !(0 <= channel && int(channel) < len(s.channels)) {
 		return
 	}
@@ -123,10 +143,10 @@ func (s *Synthesizer) ProcessMidiMessage(channel int32, command int32, data1 int
 
 	switch command {
 	case 0x80: // Note Off
-		s.NoteOff(channel, data1)
+		s.noteOff(channel, data1)
 
 	case 0x90: // Note On
-		s.NoteOn(channel, data1, data2)
+		s.noteOn(channel, data1, data2)
 
 	case 0xB0: // Controller
 		switch data1 {
@@ -179,13 +199,13 @@ func (s *Synthesizer) ProcessMidiMessage(channel int32, command int32, data1 int
 			channelInfo.setRpnFine(data2)
 
 		case 0x78: // All Sound Off
-			s.NoteOffAllChannel(channel, true)
+			s.noteOffAllChannel(channel, true)
 
 		case 0x79: // Reset All Controllers
-			s.ResetAllControllersChannel(channel)
+			s.resetAllControllersChannel(channel)
 
 		case 0x7B: // All Note Off
-			s.NoteOffAllChannel(channel, false)
+			s.noteOffAllChannel(channel, false)
 		}
 
 	case 0xC0: // Program Change
@@ -197,6 +217,12 @@ func (s *Synthesizer) ProcessMidiMessage(channel int32, command int32, data1 int
 }
 
 func (s *Synthesizer) NoteOff(channel int32, key int32) {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	s.noteOff(channel, key)
+}
+
+func (s *Synthesizer) noteOff(channel int32, key int32) {
 	if !(0 <= channel && int(channel) < len(s.channels)) {
 		return
 	}
@@ -210,8 +236,14 @@ func (s *Synthesizer) NoteOff(channel int32, key int32) {
 }
 
 func (s *Synthesizer) NoteOn(channel int32, key int32, velocity int32) {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	s.noteOn(channel, key, velocity)
+}
+
+func (s *Synthesizer) noteOn(channel int32, key int32, velocity int32) {
 	if velocity == 0 {
-		s.NoteOff(channel, key)
+		s.noteOff(channel, key)
 		return
 	}
 
@@ -262,6 +294,12 @@ func (s *Synthesizer) NoteOn(channel int32, key int32, velocity int32) {
 }
 
 func (s *Synthesizer) NoteOffAll(immediate bool) {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	s.noteOffAll(immediate)
+}
+
+func (s *Synthesizer) noteOffAll(immediate bool) {
 	if immediate {
 		s.voices.clear()
 	} else {
@@ -272,6 +310,12 @@ func (s *Synthesizer) NoteOffAll(immediate bool) {
 }
 
 func (s *Synthesizer) NoteOffAllChannel(channel int32, immediate bool) {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	s.noteOffAllChannel(channel, immediate)
+}
+
+func (s *Synthesizer) noteOffAllChannel(channel int32, immediate bool) {
 	if immediate {
 		for i := 0; i < int(s.voices.activeVoiceCount); i++ {
 			if s.voices.voices[i].channel == channel {
@@ -288,6 +332,12 @@ func (s *Synthesizer) NoteOffAllChannel(channel int32, immediate bool) {
 }
 
 func (s *Synthesizer) ResetAllControllers() {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	s.resetAllControllers()
+}
+
+func (s *Synthesizer) resetAllControllers() {
 	channelCount := len(s.channels)
 	for i := 0; i < channelCount; i++ {
 		s.channels[i].resetAllControllers()
@@ -295,6 +345,12 @@ func (s *Synthesizer) ResetAllControllers() {
 }
 
 func (s *Synthesizer) ResetAllControllersChannel(channel int32) {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	s.resetAllControllersChannel(channel)
+}
+
+func (s *Synthesizer) resetAllControllersChannel(channel int32) {
 	if !(0 <= channel && int(channel) < len(s.channels)) {
 		return
 	}
@@ -302,8 +358,21 @@ func (s *Synthesizer) ResetAllControllersChannel(channel int32) {
 	s.channels[channel].resetAllControllers()
 }
 
+// Reset puts the synthesizer back into the state of a freshly created one.
+//
+// It is a hard state boundary: after Reset returns, the next Render produces
+// samples that contain no contribution from any voice, effect delay line, or
+// partial render block that existed before the call. In-flight render data
+// (blockRead, blockLeft/blockRight) is discarded, and every reusable voice is
+// re-initialized so that a later NoteOn cannot revive pre-reset state.
 func (s *Synthesizer) Reset() {
-	s.voices.clear()
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	s.reset()
+}
+
+func (s *Synthesizer) reset() {
+	s.voices.reset()
 
 	channelCount := len(s.channels)
 	for i := 0; i < channelCount; i++ {
@@ -311,10 +380,21 @@ func (s *Synthesizer) Reset() {
 	}
 
 	if s.EnableReverbAndChorus {
-		s.reverb.mute()
-		s.chorus.mute()
+		s.reverb.reset()
+		s.chorus.reset()
+
+		zeroFloats(s.reverbInput)
+		zeroFloats(s.reverbOutputLeft)
+		zeroFloats(s.reverbOutputRight)
+		zeroFloats(s.chorusInputLeft)
+		zeroFloats(s.chorusInputRight)
+		zeroFloats(s.chorusOutputLeft)
+		zeroFloats(s.chorusOutputRight)
 	}
 
+	// Discard any samples that were rendered but not yet consumed.
+	zeroFloats(s.blockLeft)
+	zeroFloats(s.blockRight)
 	s.blockRead = s.BlockSize
 }
 
@@ -322,6 +402,11 @@ func (s *Synthesizer) Render(left []float32, right []float32) {
 	var wrote int32
 	length := int32(len(left))
 	for wrote < length {
+		// The lock is held per rendered block rather than for the whole call,
+		// so that Reset and MIDI events can be interleaved at block boundaries
+		// while still being atomic with respect to block generation.
+		s.mutex.Lock()
+
 		if s.blockRead == s.BlockSize {
 			s.renderBlock()
 			s.blockRead = 0
@@ -338,14 +423,19 @@ func (s *Synthesizer) Render(left []float32, right []float32) {
 
 		s.blockRead += rem
 		wrote += rem
+
+		s.mutex.Unlock()
 	}
 }
 
 func (s *Synthesizer) renderBlock() {
 	blockSize := int(s.BlockSize)
-	activeVoiceCount := int(s.voices.activeVoiceCount)
 
-	s.voices.process()
+	// process() deactivates voices whose envelopes or samples have finished
+	// and returns the number of voices that remain active. Only those voices
+	// have a valid block for the current render; mixing by the pre-process
+	// count would replay stale samples from a previous block.
+	activeVoiceCount := int(s.voices.process())
 
 	for i := 0; i < blockSize; i++ {
 		s.blockLeft[i] = 0
