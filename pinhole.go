@@ -9,9 +9,11 @@ import (
 	"io/ioutil"
 	"math"
 	"os"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 
 	"golang.org/x/image/font/gofont/goregular"
 
@@ -41,8 +43,6 @@ type line struct {
 	cfirst     *line
 	cprev      *line
 	cnext      *line
-
-	drawcoords *fourcorners
 }
 
 func (l *line) Rect() (min, max [3]float64) {
@@ -73,28 +73,65 @@ func (l *line) Center() []float64 {
 	}
 }
 
+// Pinhole is a reusable 3D wireframe scene.
+//
+// A scene follows a draw -> transform -> render -> transform -> render
+// lifecycle. Rendering (Image/SavePNG) never mutates the accumulated geometry,
+// so the same scene can be rendered any number of times, transformed further
+// and rendered again with deterministic, repeatable results.
+//
+// All methods are safe for concurrent use. Geometry-modifying methods and
+// rendering methods are mutually exclusive: a render always observes a single
+// consistent snapshot, while multiple goroutines may render the same
+// undisturbed scene concurrently.
 type Pinhole struct {
+	mu    sync.RWMutex
 	lines []*line
+	// stack holds insertion indices captured by Begin. The indices always
+	// refer to the insertion order of p.lines, which rendering never changes.
 	stack []int
 }
 
 func New() *Pinhole {
 	return &Pinhole{}
 }
+
+// Begin marks the start of a transform block. Every shape appended after a
+// Begin belongs to the block until the matching End. Nested blocks are
+// supported; each End closes the most recently opened block. An End without a
+// matching Begin is a no-op, so unmatched calls can never pull shapes from an
+// already finished block into a later transform.
 func (p *Pinhole) Begin() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	p.stack = append(p.stack, len(p.lines))
 }
+
+// End closes the most recent transform block. It is a no-op when no block is
+// open, which makes unmatched Begin/End pairing predictable: once a block is
+// closed its shapes are never swept up by a later transform again.
 func (p *Pinhole) End() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	if len(p.stack) > 0 {
 		p.stack = p.stack[:len(p.stack)-1]
 	}
 }
-func (p *Pinhole) Rotate(x, y, z float64) {
-	var i int
+
+// blockRange returns the half-open index range [start, len(lines)) affected by
+// a transform: the topmost open block, or every shape when no block is open.
+// Caller must hold p.mu (write).
+func (p *Pinhole) blockRange() int {
 	if len(p.stack) > 0 {
-		i = p.stack[len(p.stack)-1]
+		return p.stack[len(p.stack)-1]
 	}
-	for ; i < len(p.lines); i++ {
+	return 0
+}
+
+func (p *Pinhole) Rotate(x, y, z float64) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for i := p.blockRange(); i < len(p.lines); i++ {
 		l := p.lines[i]
 		if x != 0 {
 			l.x1, l.y1, l.z1 = rotate(l.x1, l.y1, l.z1, x, 0)
@@ -108,16 +145,13 @@ func (p *Pinhole) Rotate(x, y, z float64) {
 			l.x1, l.y1, l.z1 = rotate(l.x1, l.y1, l.z1, z, 2)
 			l.x2, l.y2, l.z2 = rotate(l.x2, l.y2, l.z2, z, 2)
 		}
-		p.lines[i] = l
 	}
 }
 
 func (p *Pinhole) Translate(x, y, z float64) {
-	var i int
-	if len(p.stack) > 0 {
-		i = p.stack[len(p.stack)-1]
-	}
-	for ; i < len(p.lines); i++ {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for i := p.blockRange(); i < len(p.lines); i++ {
 		p.lines[i].x1 += x
 		p.lines[i].y1 += y
 		p.lines[i].z1 += z
@@ -128,117 +162,144 @@ func (p *Pinhole) Translate(x, y, z float64) {
 }
 
 func (p *Pinhole) Scale(x, y, z float64) {
-	var i int
-	if len(p.stack) > 0 {
-		i = p.stack[len(p.stack)-1]
-	}
-	for ; i < len(p.lines); i++ {
-		p.lines[i].x1 *= x
-		p.lines[i].y1 *= y
-		p.lines[i].z1 *= z
-		p.lines[i].x2 *= x
-		p.lines[i].y2 *= y
-		p.lines[i].z2 *= z
-		if len(p.lines[i].str) > 0 {
-			p.lines[i].scale *= math.Min(x, y)
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for i := p.blockRange(); i < len(p.lines); i++ {
+		l := p.lines[i]
+		l.x1 *= x
+		l.y1 *= y
+		l.z1 *= z
+		l.x2 *= x
+		l.y2 *= y
+		l.z2 *= z
+		if l.str != "" {
+			// Text glyph size is a single uniform scale factor; combine the
+			// anisotropic axes conservatively so the text keeps proportional
+			// size relative to the scaled geometry around it.
+			l.scale *= math.Min(x, y)
 		}
 	}
 }
 
-func (p *Pinhole) Colorize(color color.Color) {
-	var i int
-	if len(p.stack) > 0 {
-		i = p.stack[len(p.stack)-1]
-	}
-	for ; i < len(p.lines); i++ {
-		p.lines[i].color = color
+func (p *Pinhole) Colorize(c color.Color) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for i := p.blockRange(); i < len(p.lines); i++ {
+		p.lines[i].color = c
 	}
 }
+
 func (p *Pinhole) Center() {
-	var i int
-	if len(p.stack) > 0 {
-		i = p.stack[len(p.stack)-1]
-	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	start := p.blockRange()
 	minx, miny, minz := math.Inf(+1), math.Inf(+1), math.Inf(+1)
 	maxx, maxy, maxz := math.Inf(-1), math.Inf(-1), math.Inf(-1)
-	for ; i < len(p.lines); i++ {
-		if p.lines[i].x1 < minx {
-			minx = p.lines[i].x1
+	for i := start; i < len(p.lines); i++ {
+		l := p.lines[i]
+		if l.x1 < minx {
+			minx = l.x1
 		}
-		if p.lines[i].x1 > maxx {
-			maxx = p.lines[i].x1
+		if l.x1 > maxx {
+			maxx = l.x1
 		}
-		if p.lines[i].y1 < miny {
-			miny = p.lines[i].y1
+		if l.y1 < miny {
+			miny = l.y1
 		}
-		if p.lines[i].y1 > maxy {
-			maxy = p.lines[i].y1
+		if l.y1 > maxy {
+			maxy = l.y1
 		}
-		if p.lines[i].z1 < minz {
-			minz = p.lines[i].z1
+		if l.z1 < minz {
+			minz = l.z1
 		}
-		if p.lines[i].z2 > maxz {
-			maxz = p.lines[i].z2
+		if l.z1 > maxz {
+			maxz = l.z1
 		}
-		if p.lines[i].x2 < minx {
-			minx = p.lines[i].x2
+		if l.x2 < minx {
+			minx = l.x2
 		}
-		if p.lines[i].x2 > maxx {
-			maxx = p.lines[i].x2
+		if l.x2 > maxx {
+			maxx = l.x2
 		}
-		if p.lines[i].y2 < miny {
-			miny = p.lines[i].y2
+		if l.y2 < miny {
+			miny = l.y2
 		}
-		if p.lines[i].y2 > maxy {
-			maxy = p.lines[i].y2
+		if l.y2 > maxy {
+			maxy = l.y2
 		}
-		if p.lines[i].z2 < minz {
-			minz = p.lines[i].z2
+		if l.z2 < minz {
+			minz = l.z2
 		}
-		if p.lines[i].z2 > maxz {
-			maxz = p.lines[i].z2
+		if l.z2 > maxz {
+			maxz = l.z2
 		}
 	}
 	x := (maxx + minx) / 2
 	y := (maxy + miny) / 2
 	z := (maxz + minz) / 2
-	p.Translate(-x, -y, -z)
+	for i := start; i < len(p.lines); i++ {
+		l := p.lines[i]
+		l.x1 -= x
+		l.y1 -= y
+		l.z1 -= z
+		l.x2 -= x
+		l.y2 -= y
+		l.z2 -= z
+	}
 }
 
 func (p *Pinhole) DrawString(x, y, z float64, s string) {
-	if s != "" {
-		p.DrawLine(x, y, z, x, y, z)
-		//p.lines[len(p.lines)-1].scale = 10 / 0.1 * radius
-		p.lines[len(p.lines)-1].str = s
+	if s == "" {
+		return
 	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.drawLine(x, y, z, x, y, z)
+	p.lines[len(p.lines)-1].str = s
 }
+
 func (p *Pinhole) DrawRect(minx, miny, maxx, maxy, z float64) {
-	p.DrawLine(minx, maxy, z, maxx, maxy, z)
-	p.DrawLine(maxx, maxy, z, maxx, miny, z)
-	p.DrawLine(maxx, miny, z, minx, miny, z)
-	p.DrawLine(minx, miny, z, minx, maxy, z)
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.drawLine(minx, maxy, z, maxx, maxy, z)
+	p.drawLine(maxx, maxy, z, maxx, miny, z)
+	p.drawLine(maxx, miny, z, minx, miny, z)
+	p.drawLine(minx, miny, z, minx, maxy, z)
 }
+
 func (p *Pinhole) DrawCube(minx, miny, minz, maxx, maxy, maxz float64) {
-	p.DrawLine(minx, maxy, minz, maxx, maxy, minz)
-	p.DrawLine(maxx, maxy, minz, maxx, miny, minz)
-	p.DrawLine(maxx, miny, minz, minx, miny, minz)
-	p.DrawLine(minx, miny, minz, minx, maxy, minz)
-	p.DrawLine(minx, maxy, maxz, maxx, maxy, maxz)
-	p.DrawLine(maxx, maxy, maxz, maxx, miny, maxz)
-	p.DrawLine(maxx, miny, maxz, minx, miny, maxz)
-	p.DrawLine(minx, miny, maxz, minx, maxy, maxz)
-	p.DrawLine(minx, maxy, minz, minx, maxy, maxz)
-	p.DrawLine(maxx, maxy, minz, maxx, maxy, maxz)
-	p.DrawLine(maxx, miny, minz, maxx, miny, maxz)
-	p.DrawLine(minx, miny, minz, minx, miny, maxz)
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.drawLine(minx, maxy, minz, maxx, maxy, minz)
+	p.drawLine(maxx, maxy, minz, maxx, miny, minz)
+	p.drawLine(maxx, miny, minz, minx, miny, minz)
+	p.drawLine(minx, miny, minz, minx, maxy, minz)
+	p.drawLine(minx, maxy, maxz, maxx, maxy, maxz)
+	p.drawLine(maxx, maxy, maxz, maxx, miny, maxz)
+	p.drawLine(maxx, miny, maxz, minx, miny, maxz)
+	p.drawLine(minx, miny, maxz, minx, maxy, maxz)
+	p.drawLine(minx, maxy, minz, minx, maxy, maxz)
+	p.drawLine(maxx, maxy, minz, maxx, maxy, maxz)
+	p.drawLine(maxx, miny, minz, maxx, miny, maxz)
+	p.drawLine(minx, miny, minz, minx, miny, maxz)
 }
 
 func (p *Pinhole) DrawDot(x, y, z float64, radius float64) {
-	p.DrawLine(x, y, z, x, y, z)
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.drawLine(x, y, z, x, y, z)
 	p.lines[len(p.lines)-1].scale = 10 / 0.1 * radius
 }
 
+// DrawLine appends a line segment to the scene.
 func (p *Pinhole) DrawLine(x1, y1, z1, x2, y2, z2 float64) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.drawLine(x1, y1, z1, x2, y2, z2)
+}
+
+// drawLine appends a segment. Callers must hold p.mu (write).
+func (p *Pinhole) drawLine(x1, y1, z1, x2, y2, z2 float64) {
 	l := &line{
 		x1: x1, y1: y1, z1: z1,
 		x2: x2, y2: y2, z2: z2,
@@ -247,34 +308,38 @@ func (p *Pinhole) DrawLine(x1, y1, z1, x2, y2, z2 float64) {
 	}
 	p.lines = append(p.lines, l)
 }
+
+// DrawCircle appends a closed circle made of circleSteps joined polyline
+// segments. The final segment returns to the first point so the seam is
+// geometrically closed at construction time and stays closed after rendering.
 func (p *Pinhole) DrawCircle(x, y, z float64, radius float64) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	var fx, fy, fz float64
 	var lx, ly, lz float64
 	var first, prev *line
 	// we go one beyond the steps because we need to join at the end
 	for i := float64(0); i <= circleSteps; i++ {
-		var dx, dy, dz float64
-		dx, dy = destination(x, y, (math.Pi*2)/circleSteps*i, radius)
-		dz = z
+		dx, dy := destination(x, y, (math.Pi*2)/circleSteps*i, radius)
+		dz := z
 		if i > 0 {
 			if i == circleSteps {
-				p.DrawLine(lx, ly, lz, fx, fy, fz)
+				p.drawLine(lx, ly, lz, fx, fy, fz)
 			} else {
-				p.DrawLine(lx, ly, lz, dx, dy, dz)
+				p.drawLine(lx, ly, lz, dx, dy, dz)
 			}
-			line := p.lines[len(p.lines)-1]
-			line.nocaps = true
-			line.circle = true
+			seg := p.lines[len(p.lines)-1]
+			seg.nocaps = true
+			seg.circle = true
 			if first == nil {
-				first = line
+				first = seg
 			}
-			line.cfirst = first
-			line.cprev = prev
+			seg.cfirst = first
+			seg.cprev = prev
 			if prev != nil {
-				prev.cnext = line
+				prev.cnext = seg
 			}
-			prev = line
-
+			prev = seg
 		} else {
 			fx, fy, fz = dx, dy, dz
 		}
@@ -302,18 +367,18 @@ func (a byDistance) Len() int {
 func (a byDistance) Less(i, j int) bool {
 	imin, imax := a[i].Rect()
 	jmin, jmax := a[j].Rect()
-	for i := 2; i >= 0; i-- {
-		if imax[i] > jmax[i] {
-			return i == 2
+	for k := 2; k >= 0; k-- {
+		if imax[k] > jmax[k] {
+			return k == 2
 		}
-		if imax[i] < jmax[i] {
-			return i != 2
+		if imax[k] < jmax[k] {
+			return k != 2
 		}
-		if imin[i] > jmin[i] {
-			return i == 2
+		if imin[k] > jmin[k] {
+			return k == 2
 		}
-		if imin[i] < jmin[i] {
-			return i != 2
+		if imin[k] < jmin[k] {
+			return k != 2
 		}
 	}
 	return false
@@ -322,14 +387,34 @@ func (a byDistance) Swap(i, j int) {
 	a[i], a[j] = a[j], a[i]
 }
 
+// Image renders the scene to a new RGBA image. The accumulated geometry is
+// never modified: sorting, projection and all per-render caches operate on
+// local copies, so calling Image repeatedly (or interleaved with further
+// transforms) produces deterministic results and concurrent calls do not
+// interfere with each other.
 func (p *Pinhole) Image(width, height int, opts *ImageOptions) *image.RGBA {
+	// Rendering only reads geometry. Taking RLock serializes against any
+	// concurrent draw/transform and gives every render a consistent snapshot;
+	// multiple renders of an undisturbed scene proceed concurrently.
+	p.mu.RLock()
+	defer p.mu.RUnlock()
 	if opts == nil {
-		opts = DefaultImageOptions
+		o := *DefaultImageOptions
+		opts = &o
 	}
-	sort.Sort(byDistance(p.lines))
-	for _, line := range p.lines {
-		line.drawcoords = nil
-	}
+	img := p.render(width, height, opts)
+	return img
+}
+
+// render draws the scene into a fresh image. Caller must hold p.mu (at least
+// read) and must not mutate p.lines while it runs.
+func (p *Pinhole) render(width, height int, opts *ImageOptions) *image.RGBA {
+	// Work on a render-local copy of the shape slice. Depth sorting therefore
+	// cannot disturb the insertion order that Begin/End indices rely on.
+	ordered := make([]*line, len(p.lines))
+	copy(ordered, p.lines)
+	sort.Sort(byDistance(ordered))
+
 	img := image.NewRGBA(image.Rect(0, 0, width, height))
 	c := gg.NewContextForRGBA(img)
 	if opts.BGColor != nil {
@@ -338,30 +423,35 @@ func (p *Pinhole) Image(width, height int, opts *ImageOptions) *image.RGBA {
 		c.Fill()
 	}
 
+	// Per-render projection cache for circle segments. Keeping it local means
+	// no render ever leaves state behind on the shapes, which is what keeps
+	// repeated renders identical and concurrent renders independent.
+	circleCoords := make(map[*line]*fourcorners)
+
 	capsMap := make(map[color.Color]*capTree)
 	var ccolor color.Color
 	var caps *capTree
 	fwidth, fheight := float64(width), float64(height)
 	focal := math.Min(fwidth, fheight) / 2
-	maybeDraw := func(line *line) *fourcorners {
-		x1, y1, z1 := line.x1, line.y1, line.z1
-		x2, y2, z2 := line.x2, line.y2, line.z2
+	maybeDraw := func(l *line) *fourcorners {
+		x1, y1, z1 := l.x1, l.y1, l.z1
+		x2, y2, z2 := l.x2, l.y2, l.z2
 		px1, py1 := projectPoint(x1, y1, z1, fwidth, fheight, focal, opts.Scale)
 		px2, py2 := projectPoint(x2, y2, z2, fwidth, fheight, focal, opts.Scale)
-		if !onscreen(fwidth, fheight, px1, py1, px2, py2) && !line.circle && line.str == "" {
+		if !onscreen(fwidth, fheight, px1, py1, px2, py2) && !l.circle && l.str == "" {
 			return nil
 		}
-		t1 := lineWidthAtZ(z1, focal) * opts.LineWidth * line.scale
-		t2 := lineWidthAtZ(z2, focal) * opts.LineWidth * line.scale
-		if line.str != "" {
+		t1 := lineWidthAtZ(z1, focal) * opts.LineWidth * l.scale
+		t2 := lineWidthAtZ(z2, focal) * opts.LineWidth * l.scale
+		if l.str != "" {
 			sz := 10 * t1
 			c.SetFontFace(truetype.NewFace(gof, &truetype.Options{Size: sz}))
-			w, h := c.MeasureString(line.str)
-			c.DrawString(line.str, px1-w/2, py1+h*.4)
+			w, h := c.MeasureString(l.str)
+			c.DrawString(l.str, px1-w/2, py1+h*.4)
 			return nil
 		}
 		var cap1, cap2 bool
-		if !line.nocaps {
+		if !l.nocaps {
 			cap1 = caps.insert(x1, y1, z1)
 			cap2 = caps.insert(x2, y2, z2)
 		}
@@ -369,12 +459,12 @@ func (p *Pinhole) Image(width, height int, opts *ImageOptions) *image.RGBA {
 			px1, py1, px2, py2,
 			t1, t2,
 			cap1, cap2,
-			line.circle,
+			l.circle,
 		)
 	}
-	for _, line := range p.lines {
-		if line.color != ccolor {
-			ccolor = line.color
+	for _, l := range ordered {
+		if l.color != ccolor {
+			ccolor = l.color
 			caps = capsMap[ccolor]
 			if caps == nil {
 				caps = newCapTree()
@@ -382,30 +472,36 @@ func (p *Pinhole) Image(width, height int, opts *ImageOptions) *image.RGBA {
 			}
 			c.SetColor(ccolor)
 		}
-		if line.circle {
-			if line.drawcoords == nil {
-				// need to process the coords for all segments belonging to
-				// the current circle segment.
-				// first get the basic estimates
-				var coords []*fourcorners
-				seg := line.cfirst
+		if l.circle {
+			coords, ok := circleCoords[l]
+			if !ok {
+				// First time we meet this circle: project every segment of the
+				// circle onto render-local fourcorners, then join neighboring
+				// segment midpoints so the polyline (including the final
+				// segment back to the first point) forms a closed seam.
+				var segCoords []*fourcorners
+				seg := l.cfirst
 				for seg != nil {
-					seg.drawcoords = maybeDraw(seg)
-					if seg.drawcoords == nil {
-						panic("nil!")
+					fc := maybeDraw(seg)
+					if fc == nil {
+						// Degenerate projection (e.g. zero-radius circle or a
+						// segment collapsing to one pixel). Emit a minimal
+						// quad at the projected point instead of panicking, so
+						// the circle still renders as a dot and never aborts.
+						px, py := projectPoint(seg.x1, seg.y1, seg.z1, fwidth, fheight, focal, opts.Scale)
+						fc = &fourcorners{px, py, px, py, px, py, px, py}
 					}
-					coords = append(coords, seg.drawcoords)
+					segCoords = append(segCoords, fc)
 					seg = seg.cnext
 				}
-				// next reprocess to join the midpoints
-				for i := 0; i < len(coords); i++ {
+				for i := 0; i < len(segCoords); i++ {
 					var line1, line2 *fourcorners
 					if i == 0 {
-						line1 = coords[len(coords)-1]
+						line1 = segCoords[len(segCoords)-1]
 					} else {
-						line1 = coords[i-1]
+						line1 = segCoords[i-1]
 					}
-					line2 = coords[i]
+					line2 = segCoords[i]
 					midx1 := (line2.x1 + line1.x4) / 2
 					midy1 := (line2.y1 + line1.y4) / 2
 					midx2 := (line2.x2 + line1.x3) / 2
@@ -418,18 +514,26 @@ func (p *Pinhole) Image(width, height int, opts *ImageOptions) *image.RGBA {
 					line2.y2 = midy2
 					line1.x3 = midx2
 					line1.y3 = midy2
-
 				}
+				// Index every segment to its own joined quad so the remaining
+				// segments reuse their coordinates when reached.
+				seg = l.cfirst
+				for _, fc := range segCoords {
+					circleCoords[seg] = fc
+					seg = seg.cnext
+				}
+				coords = circleCoords[l]
 			}
-			// draw the cached coords
-			c.MoveTo(line.drawcoords.x1-math.SmallestNonzeroFloat64, line.drawcoords.y1-math.SmallestNonzeroFloat64)
-			c.LineTo(line.drawcoords.x2-math.SmallestNonzeroFloat64, line.drawcoords.y2-math.SmallestNonzeroFloat64)
-			c.LineTo(line.drawcoords.x3+math.SmallestNonzeroFloat64, line.drawcoords.y3+math.SmallestNonzeroFloat64)
-			c.LineTo(line.drawcoords.x4+math.SmallestNonzeroFloat64, line.drawcoords.y4+math.SmallestNonzeroFloat64)
-			c.LineTo(line.drawcoords.x1-math.SmallestNonzeroFloat64, line.drawcoords.y1-math.SmallestNonzeroFloat64)
+			// Draw the cached quad for this segment. The last segment closes
+			// back onto the first point's quad, so the seam stays connected.
+			c.MoveTo(coords.x1-math.SmallestNonzeroFloat64, coords.y1-math.SmallestNonzeroFloat64)
+			c.LineTo(coords.x2-math.SmallestNonzeroFloat64, coords.y2-math.SmallestNonzeroFloat64)
+			c.LineTo(coords.x3+math.SmallestNonzeroFloat64, coords.y3+math.SmallestNonzeroFloat64)
+			c.LineTo(coords.x4+math.SmallestNonzeroFloat64, coords.y4+math.SmallestNonzeroFloat64)
+			c.LineTo(coords.x1-math.SmallestNonzeroFloat64, coords.y1-math.SmallestNonzeroFloat64)
 			c.ClosePath()
 		} else {
-			maybeDraw(line)
+			maybeDraw(l)
 		}
 		c.Fill()
 	}
@@ -447,6 +551,12 @@ func drawUnbalancedLineSegment(c *gg.Context,
 	circleSegment bool,
 ) *fourcorners {
 	if x1 == x2 && y1 == y2 {
+		if circleSegment {
+			// A collapsed circle segment still needs a (degenerate) quad so
+			// callers never receive nil; the seam-joining pass treats it as a
+			// point and neighboring segments keep the ring closed.
+			return &fourcorners{x1, y1, x1, y1, x1, y1, x1, y1}
+		}
 		c.DrawCircle(x1, y1, t1/2)
 		return nil
 	}
@@ -510,12 +620,12 @@ func onscreen(w, h float64, x1, y1, x2, y2 float64) bool {
 }
 
 func (p *Pinhole) LoadObj(r io.Reader) error {
-	var faces [][][3]float64
 	data, err := ioutil.ReadAll(r)
 	if err != nil {
 		return err
 	}
 	var verts [][3]float64
+	var faces [][][3]float64
 	for ln, line := range strings.Split(string(data), "\n") {
 		for {
 			nline := strings.Replace(line, "  ", " ", -1)
@@ -554,40 +664,69 @@ func (p *Pinhole) LoadObj(r io.Reader) error {
 			}
 		}
 	}
-	for _, faces := range faces {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, face := range faces {
 		var fx, fy, fz float64
 		var lx, ly, lz float64
 		var i int
-		for _, face := range faces {
+		for _, fvert := range face {
 			if i == 0 {
-				fx, fy, fz = face[0], face[1], face[2]
+				fx, fy, fz = fvert[0], fvert[1], fvert[2]
 			} else {
-				p.DrawLine(lx, ly, lz, face[0], face[1], face[2])
+				p.drawLine(lx, ly, lz, fvert[0], fvert[1], fvert[2])
 			}
-			lx, ly, lz = face[0], face[1], face[2]
+			lx, ly, lz = fvert[0], fvert[1], fvert[2]
 			i++
 		}
 		if i > 1 {
-			p.DrawLine(lx, ly, lz, fx, fy, fz)
+			p.drawLine(lx, ly, lz, fx, fy, fz)
 		}
 	}
 	return nil
 }
 
+// SavePNG renders the scene and writes it to path atomically: the image is
+// encoded into a temporary file in the same directory and renamed into place
+// only after a successful encode. A failure therefore never leaves a truncated
+// target file and never leaves the scene in a state that cannot be rendered
+// again.
 func (p *Pinhole) SavePNG(path string, width, height int, opts *ImageOptions) error {
-	file, err := os.Create(path)
+	img := p.Image(width, height, opts)
+
+	dir := filepath.Dir(path)
+	base := filepath.Base(path)
+	tmp, err := os.CreateTemp(dir, base+".tmp-*")
 	if err != nil {
 		return err
 	}
-	defer file.Close()
-	return png.Encode(file, p.Image(width, height, opts))
+	tmpName := tmp.Name()
+	cleanup := func() {
+		tmp.Close()
+		os.Remove(tmpName)
+	}
+	if err := png.Encode(tmp, img); err != nil {
+		cleanup()
+		return err
+	}
+	// Close before renaming; on Windows an open handle cannot be moved.
+	if err := tmp.Close(); err != nil {
+		os.Remove(tmpName)
+		return err
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		os.Remove(tmpName)
+		return err
+	}
+	return nil
 }
 
 // projectPoint projects a 3d point cartesian point to 2d screen coords.
-//     Origin is the center
-//     X is left/right
-//     Y is down/up
-//     Z is near/far, the 0 position is focal distance away from lens.
+//
+//	Origin is the center
+//	X is left/right
+//	Y is down/up
+//	Z is near/far, the 0 position is focal distance away from lens.
 func projectPoint(
 	x, y, z float64, // 3d point to project
 	w, h, f float64, // width, height, focal
