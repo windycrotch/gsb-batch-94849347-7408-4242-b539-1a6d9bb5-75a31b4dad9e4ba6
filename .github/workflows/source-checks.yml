@@ -1,0 +1,107 @@
+name: Source and media checks
+on:
+  workflow_call:
+permissions:
+  contents: read
+jobs:
+  native:
+    name: Native source and media tests
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: ${{ matrix.runner == 'ubuntu-24.04' && '0' || '1' }}
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: '1.27.4'
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '24'
+      - run: sudo apt-get update && sudo apt-get install -y ffmpeg
+      - run: test -z "$(gofmt -l cmd internal)"
+      - run: python3 packaging/test-native-publishing.py
+      - run: python3 scripts/test-release-policy.py
+      - run: python3 scripts/test-sync-docker-latest.py
+      - run: python3 scripts/test-image-vulnerabilities.py
+      - run: node --test scripts/ui.test.mjs
+      - name: Exercise tuner loading and automatic retries in Chromium
+        if: matrix.runner == 'ubuntu-24.04'
+        run: |
+          npm install --prefix "$RUNNER_TEMP/ui-deps" --no-audit --no-fund playwright@1.55.1
+          "$RUNNER_TEMP/ui-deps/node_modules/.bin/playwright" install --with-deps chromium
+          PLAYWRIGHT_MODULE="$RUNNER_TEMP/ui-deps/node_modules/playwright" python3 scripts/test-tuner-loading.py
+      - run: go vet ./...
+      - run: go run golang.org/x/vuln/cmd/govulncheck@v1.9.0 ./...
+      - run: sh scripts/fixtures.sh /tmp/antennarr-fixtures
+      - run: ANTENNARR_TEST_FIXTURES=/tmp/antennarr-fixtures go test -race -p 1 -timeout 15m ./...
+      - run: python3 scripts/make-upgrade-fixture.py /tmp/antennarr-upgrade-fixture
+      - run: ANTENNARR_UPGRADE_FIXTURE=/tmp/antennarr-upgrade-fixture go test ./internal/recovery -run TestPublishedV1UpgradeAndManualRestore -count=1
+      - run: python3 scripts/make-upgrade-fixture.py --baseline v1.0.4 /tmp/antennarr-v104-upgrade-fixture
+      - run: ANTENNARR_V104_UPGRADE_FIXTURE=/tmp/antennarr-v104-upgrade-fixture go test ./internal/recovery -run TestPublishedV104UpgradeAndManualRestore -count=1
+      - run: python3 scripts/make-upgrade-fixture.py --baseline v1.0.9 /tmp/antennarr-v109-upgrade-fixture
+      - run: ANTENNARR_V109_UPGRADE_FIXTURE=/tmp/antennarr-v109-upgrade-fixture go test ./internal/recovery -run TestPublishedV109UpgradeAndManualRestore -count=1
+      - name: Verify stable 1.1 patch compatibility
+        if: matrix.runner == 'ubuntu-24.04'
+        shell: bash
+        run: |
+          set -euo pipefail
+          scratch=$(mktemp -d)
+          trap 'rm -rf "$scratch"' EXIT
+          go build -trimpath -o "$scratch/candidate" ./cmd/antennarr
+          git tag --list 'v1.1.*' --sort=version:refname > "$scratch/tags"
+          tested=0
+          while IFS= read -r tag; do
+            [[ $tag =~ ^v1\.1\.(0|[1-9][0-9]*)$ ]] || continue
+            echo "Checking $tag against the candidate"
+            mkdir "$scratch/$tag"
+            git archive "refs/tags/$tag" | tar -x -C "$scratch/$tag"
+            go -C "$scratch/$tag" build -trimpath -o "$scratch/baseline" ./cmd/antennarr
+            python3 scripts/test-patch-compatibility.py "$scratch/baseline" "$scratch/candidate"
+            tested=$((tested + 1))
+          done < "$scratch/tags"
+          if (( tested == 0 )); then
+            python3 scripts/test-patch-compatibility.py "$scratch/candidate" "$scratch/candidate"
+          fi
+      - run: GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -trimpath -o /tmp/antennarr-arm64 ./cmd/antennarr
+      - run: docker compose -f compose.portable.yaml config --quiet
+      - run: ANTENNARR_PORT_RANGE=41000-41006 docker compose -f compose.portable.yaml -f compose.range.yaml config --quiet
+      - run: docker build --pull -t antennarr:source-check .
+      - run: ANTENNARR_TEST_IMAGE=antennarr:source-check python3 packaging/test-permissions.py
+      - run: ANTENNARR_TEST_IMAGE=antennarr:source-check ANTENNARR_TEST_FIXTURES=/tmp/antennarr-fixtures sh packaging/test-runtime-media.sh
+      - name: Install pinned Grype from the release archive
+        id: scanner
+        run: sh scripts/install-ci-grype.sh
+      - name: Scan runtime packages
+        uses: anchore/scan-action@11983a512817154c80a9db660c1a184be7513ed6 # v7.4.3
+        with:
+          image: antennarr:source-check
+          grype-version: ${{ steps.scanner.outputs.version }}
+          fail-build: false
+          output-format: json
+          output-file: /tmp/image-vulnerabilities.json
+      - name: Retain complete vulnerability report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: vulnerabilities-source-${{ matrix.runner }}
+          path: /tmp/image-vulnerabilities.json
+          if-no-files-found: error
+      - name: Reject fixable high and critical vulnerabilities
+        run: python3 scripts/check-image-vulnerabilities.py < /tmp/image-vulnerabilities.json
+
+  test:
+    name: Source and media tests
+    needs: native
+    if: always()
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Require both architectures
+        env:
+          RESULT: ${{ needs.native.result }}
+        run: test "$RESULT" = success
