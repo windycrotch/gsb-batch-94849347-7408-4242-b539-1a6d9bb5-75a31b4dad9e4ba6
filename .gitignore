@@ -1,1 +1,4 @@
 tengen
+.env
+.env.*
+!.env.example

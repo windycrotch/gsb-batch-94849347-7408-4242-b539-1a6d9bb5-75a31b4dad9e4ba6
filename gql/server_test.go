@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestServer_LoginHandler(t *testing.T) {
@@ -71,7 +72,12 @@ func makeTestServer() *server {
 		"", 0, false,
 	}
 	repo := repository.NewRepository(test.DB(), test.PubSub())
-	return newServer(&config, nil, repo)
+	auth := auth{
+		repo:        *repo,
+		signingKey:  []byte("supersecret"),
+		jwtLifetime: 24 * time.Hour,
+	}
+	return newServer(&config, nil, auth, repo)
 }
 
 func TestMain(m *testing.M) {

@@ -32,15 +32,40 @@ func PubSub() *pubsub.DbPubSub {
 	return ps
 }
 
+// PubSubConnectionString builds a Postgres connection string from the loaded
+// environment, for tests that need an isolated listener instance.
+func PubSubConnectionString(t interface{ Helper() }) string {
+	t.Helper()
+	port, err := strconv.Atoi(os.Getenv("TENGEN_DB_PORT"))
+	if err != nil {
+		log.Fatal("Could not parse TENGEN_DB_PORT: ", err)
+	}
+	config := db.PostgresDBConfig{
+		Host:     os.Getenv("TENGEN_DB_HOST"),
+		Port:     port,
+		User:     os.Getenv("TENGEN_DB_USER"),
+		Password: os.Getenv("TENGEN_DB_PASSWORD"),
+		Database: os.Getenv("TENGEN_DB_DATABASE"),
+	}
+	return config.Url()
+}
+
 func TestMain(m *testing.M, suite string) {
 	godotenv.Load("../.env.test")
 
 	db := initializeTestDB(suite)
 
 	setupFixtures(db)
+
+	// Start the Postgres LISTEN goroutine used by subscription tests.
+	ps.Start()
+
 	//	defer teardownFixtures(db)
 	rv := m.Run()
 
+	// Stop the listener and close subscriber channels so no goroutine leaks,
+	// then exit with the test result code.
+	ps.Stop()
 	os.Exit(rv)
 
 }

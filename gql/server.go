@@ -12,7 +12,9 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"os/signal"
 	"strconv"
+	"syscall"
 	"time"
 )
 
@@ -175,5 +177,16 @@ func Serve() {
 
 	schema := makeSchema(repo, auth)
 	s := makeServer(schema, auth, repo)
+
+	// On shutdown stop the pubsub listener and close subscriber channels so
+	// the listen/fan-out goroutines exit instead of leaking.
+	go func() {
+		sig := make(chan os.Signal, 1)
+		signal.Notify(sig, os.Interrupt, syscall.SIGTERM)
+		<-sig
+		log.Println("shutting down: stopping pubsub listeners")
+		repo.Close()
+	}()
+
 	s.Start()
 }

@@ -3,10 +3,11 @@ package gql
 import (
 	"context"
 	"errors"
+	"log"
+
 	"github.com/tengen-io/server/models"
 	"github.com/tengen-io/server/pubsub"
 	"github.com/tengen-io/server/repository"
-	"log"
 )
 
 type Resolver struct {
@@ -142,28 +143,54 @@ func (r *subscriptionResolver) MatchmakingRequestCompletions(ctx context.Context
 		return nil, err
 	}
 
+	events, unsubscribe := r.repo.Subscribe(pubsub.MkTopic(pubsub.TopicCategoryMatchmakeRequests, id.User.Id))
+
 	rv := make(chan *models.MatchmakingRequestCompletionPayload, 5)
-	c := r.repo.Subscribe(pubsub.MkTopic(pubsub.TopicCategoryMatchmakeRequests, id.User.Id))
 
 	go func() {
-		for event := range c {
-			gameId, ok := event.Payload["game"].(string)
-			if !ok {
-				// TODO: log
+		// On any exit (client disconnect, server shutdown, or source channel
+		// close) remove the broker listener and close the output channel so
+		// gqlgen ends the subscription and no goroutine/channel is leaked.
+		defer func() {
+			unsubscribe()
+			close(rv)
+		}()
+
+		for {
+			select {
+			case <-ctx.Done():
+				// Websocket disconnected or request context was cancelled.
 				return
-			}
-			game, err := r.repo.GetGameById(gameId)
+			case event, ok := <-events:
+				if !ok {
+					// Broker shut down (or this subscription was removed).
+					return
+				}
 
-			if err != nil {
-				// TODO: log
-				return
-			}
+				gameId, ok := event.Payload["game"].(string)
+				if !ok {
+					log.Printf("subscription: event missing game id: %+v", event)
+					continue
+				}
 
-			payload := &models.MatchmakingRequestCompletionPayload{
-				Game: *game,
-			}
+				game, err := r.repo.GetGameById(gameId)
+				if err != nil {
+					// Transient lookup failure: log and keep the subscription
+					// alive for subsequent events rather than killing it.
+					log.Printf("subscription: unable to load game %s: %s", gameId, err)
+					continue
+				}
 
-			rv <- payload
+				payload := &models.MatchmakingRequestCompletionPayload{
+					Game: *game,
+				}
+
+				select {
+				case rv <- payload:
+				case <-ctx.Done():
+					return
+				}
+			}
 		}
 	}()
 

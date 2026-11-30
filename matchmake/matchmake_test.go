@@ -33,6 +33,32 @@ func Test_tick(t *testing.T) {
 			[]models.MatchmakingRequest{r(1, 1, 5, 3), r(2, 2, 3, 3)},
 			[]struct{ i, j string }{{"1", "2"}},
 		},
+		{
+			"every request is consumed at most once",
+			// Three mutually-compatible requests: the first pair must not be
+			// broken up, and the leftover request must not be paired twice.
+			[]models.MatchmakingRequest{
+				r(1, 1, 5, 10),
+				r(2, 2, 5, 10),
+				r(3, 3, 5, 10),
+			},
+			[]struct{ i, j string }{{"1", "2"}},
+		},
+		{
+			"structurally equal requests still distinguished by id",
+			// Same rank/delta but different ids/users: consumed tracking must
+			// rely on the primary key rather than value equality.
+			[]models.MatchmakingRequest{
+				r(10, 100, 5, 10),
+				r(20, 200, 5, 10),
+			},
+			[]struct{ i, j string }{{"10", "20"}},
+		},
+		{
+			"no compatible pair",
+			[]models.MatchmakingRequest{r(1, 1, 100, 1), r(2, 2, 0, 1)},
+			[]struct{ i, j string }{},
+		},
 	}
 
 	for _, testCase := range testCases {
@@ -59,6 +85,16 @@ func Test_tick(t *testing.T) {
 			}
 
 			assert.Len(t, testCase.expected, found)
+
+			// No request id appears in more than one produced pair.
+			seen := make(map[string]int)
+			for _, m := range matches {
+				seen[m.i.Id]++
+				seen[m.j.Id]++
+			}
+			for id, count := range seen {
+				assert.Equal(t, 1, count, "request %s was selected more than once in a round", id)
+			}
 		})
 	}
 }
