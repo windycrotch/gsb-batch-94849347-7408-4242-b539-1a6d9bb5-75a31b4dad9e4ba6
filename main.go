@@ -17,17 +17,16 @@
 package main
 
 import (
-	"bytes"
 	"flag"
 	"fmt"
 	"log"
 	"net"
 	"net/http"
+	"os"
 	"time"
 
 	"github.com/gorilla/websocket"
 	"github.com/markbates/pkger"
-	"github.com/thinkski/go-v4l2"
 )
 
 // Command line flag parameters
@@ -42,11 +41,18 @@ func init() {
 }
 
 const (
-	nalTypeNonIDRCodedSlice = 1
-	nalTypeIDRCodedSlice    = 5
+	// Video geometry advertised in the initialization segment.
+	videoWidth  = 1280
+	videoHeight = 720
 
 	// Time allowed to write a message to the peer.
 	writeWait = 10 * time.Second
+
+	// Time allowed to read the next pong message from the peer.
+	pongWait = 60 * time.Second
+
+	// Send pings to peer with this period. Must be less than pongWait.
+	pingPeriod = (pongWait * 9) / 10
 )
 
 // Websocket parameters
@@ -63,140 +69,6 @@ var upgrader = websocket.Upgrader{
 	},
 }
 
-// client structure
-type client struct {
-	hub     *hub
-	conn    *websocket.Conn // Websocket connection
-	frags   chan []byte     // Buffered channel of outbound MP4 fragments
-	n       int             // Frame number
-	haveIDR bool            // Received i-frame?
-}
-
-// hub maintains a set of active clients and broadcasts video to clients
-type hub struct {
-	clients    map[*client]bool // registered clients
-	nals       chan []byte      // NAL units from camera source
-	register   chan *client     // register requests from clients
-	unregister chan *client     // unregister requests from clients
-}
-
-// newHub instantiates a new hub
-func newHub() *hub {
-	return &hub{
-		clients:    make(map[*client]bool),
-		nals:       make(chan []byte),
-		register:   make(chan *client),
-		unregister: make(chan *client),
-	}
-}
-
-// run processes register and unregister requests, and nal units
-func (h *hub) run() {
-	for {
-		select {
-		// Register request
-		case c := <-h.register:
-			h.clients[c] = true
-
-			var frag bytes.Buffer
-			writeFTYP(&frag)
-			writeMOOV(&frag, 1280, 720)
-			c.frags <- frag.Bytes()
-
-		// Unregister request
-		case c := <-h.unregister:
-			if _, ok := h.clients[c]; ok {
-				delete(h.clients, c)
-				close(c.frags)
-			}
-
-		// New NAL from source
-		case nal := <-h.nals:
-			nal = bytes.TrimPrefix(nal, []byte{0, 0, 0, 1})
-			if len(nal) == 0 {
-				break
-			}
-			nalType := (nal[0] & 0x1F)
-
-			for c := range h.clients {
-				var frag bytes.Buffer
-
-				switch nalType {
-				case nalTypeIDRCodedSlice:
-					c.haveIDR = true
-					fallthrough
-				case nalTypeNonIDRCodedSlice:
-					if c.haveIDR {
-						writeMOOF(&frag, c.n, nal)
-						writeMDAT(&frag, nal)
-						c.n++
-
-						select {
-						// Write MP4 fragment
-						case c.frags <- frag.Bytes():
-
-						// Buffered channel full. Drop client.
-						default:
-							close(c.frags)
-							delete(h.clients, c)
-						}
-					}
-				default:
-					// noop
-				}
-			}
-		}
-	}
-}
-
-type source struct {
-	device *v4l2.Device
-	hub    *hub
-}
-
-func newSource(h *hub) *source {
-	// Open device
-	dev, err := v4l2.Open("/dev/video0")
-	if nil != err {
-		log.Fatal(err)
-	}
-
-	// Set pixel format
-	if err := dev.SetPixelFormat(
-		1280,
-		720,
-		v4l2.V4L2_PIX_FMT_H264,
-	); nil != err {
-		log.Fatal(err)
-	}
-
-	// Set bitrate
-	if err := dev.SetBitrate(1500000); nil != err {
-		log.Fatal(err)
-	}
-
-	return &source{
-		device: dev,
-		hub:    h,
-	}
-}
-
-func (s *source) run() {
-	// Start stream
-	if err := s.device.Start(); nil != err {
-		log.Fatal(err)
-	}
-	defer s.device.Stop()
-
-	for {
-		select {
-		case b := <-s.device.C:
-			s.hub.nals <- b.Data
-			b.Release()
-		}
-	}
-}
-
 // Handle websocket client connections
 func serveWs(h *hub, w http.ResponseWriter, r *http.Request) {
 	// Upgrade websocket connection from HTTP to TCP
@@ -206,44 +78,97 @@ func serveWs(h *hub, w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Instantiate client
-	c := &client{hub: h, conn: conn, frags: make(chan []byte, 30), n: 1}
-	c.hub.register <- c
+	// Instantiate client. Registration is delivered to the hub goroutine,
+	// which is the only writer of client state and of the fragment stream.
+	c := newClient(h, conn)
+	if !h.attach(c) {
+		return // server is shutting down
+	}
 
 	// Go routine writes new MP4 fragment to client websocket
-	go func(c *client) {
-		defer func() {
-			c.conn.Close()
-		}()
+	go writePump(c)
 
-		for {
-			select {
-			case frag, ok := <-c.frags:
-				c.conn.SetWriteDeadline(time.Now().Add(writeWait))
-				if !ok {
-					// Hub closed the channel
-					c.conn.WriteMessage(websocket.CloseMessage, []byte{})
-					return
-				}
+	// Go routine reads (and discards) peer messages, keeping the connection's
+	// read side drained so disconnects and control frames are observed.
+	go readPump(c)
+}
 
-				// Write next segment
-				nw, err := c.conn.NextWriter(websocket.BinaryMessage)
-				if nil != err {
-					return
-				}
-				nw.Write(frag)
+// readPump consumes client messages and notices when the peer goes away.
+func readPump(c *client) {
+	defer func() {
+		c.hub.retire(c)
+	}()
 
-				// Close writer
-				if err := nw.Close(); nil != err {
-					return
-				}
+	c.conn.SetReadLimit(512)
+	_ = c.conn.SetReadDeadline(time.Now().Add(pongWait))
+	c.conn.SetPongHandler(func(string) error {
+		return c.conn.SetReadDeadline(time.Now().Add(pongWait))
+	})
+
+	for {
+		if _, _, err := c.conn.NextReader(); nil != err {
+			return
+		}
+	}
+}
+
+// writePump serializes all writes for one viewer. Since the hub never writes
+// to the connection directly, a slow or vanished viewer can only ever stall
+// or fail its own writer goroutine, never the shared broadcast loop.
+func writePump(c *client) {
+	ping := time.NewTicker(pingPeriod)
+	defer func() {
+		ping.Stop()
+		c.stop()
+		c.hub.retire(c)
+	}()
+
+	for {
+		select {
+		case <-c.done:
+			// Hub retired this viewer.
+			return
+
+		case frag := <-c.send:
+			_ = c.conn.SetWriteDeadline(time.Now().Add(writeWait))
+			w, err := c.conn.NextWriter(websocket.BinaryMessage)
+			if nil != err {
+				return
+			}
+			if _, err := w.Write(frag); nil != err {
+				return
+			}
+			if err := w.Close(); nil != err {
+				return
+			}
+
+		case <-ping.C:
+			if err := c.conn.WriteControl(
+				websocket.PingMessage, nil,
+				time.Now().Add(writeWait),
+			); nil != err {
+				return
 			}
 		}
-	}(c)
+	}
+}
+
+// newMux wires the websocket endpoint and the embedded static page.
+func newMux(h *hub) *http.ServeMux {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/websocket", func(w http.ResponseWriter, r *http.Request) {
+		serveWs(h, w, r)
+	})
+	mux.Handle("/", http.FileServer(pkger.Dir("/web/static")))
+	return mux
 }
 
 func main() {
 	flag.Parse()
+
+	if flagSelftest {
+		os.Exit(runSelftest())
+	}
 
 	// Parse host:port into host and port
 	host, port, err := net.SplitHostPort(flagListen)
@@ -252,19 +177,27 @@ func main() {
 	}
 
 	// One-to-many hub broadcasts NAL units as MP4 fragments to clients
-	hub := newHub()
+	hub := newHub(videoWidth, videoHeight)
 	go hub.run()
 
-	// Open source
-	src := newSource(hub)
+	// Open source. A file replay is used when -source is set, otherwise the
+	// camera at /dev/video0. This keeps the normal camera behavior unchanged
+	// while making the full pipeline runnable on any machine.
+	var src *source
+	if flagSource != "" {
+		src, err = newFileSource(hub, flagSource)
+		if nil != err {
+			log.Fatal(err)
+		}
+	} else {
+		src, err = newCameraSource(hub, "/dev/video0")
+		if nil != err {
+			log.Fatal(err)
+		}
+	}
 	go src.run()
-
-	http.HandleFunc("/websocket", func(w http.ResponseWriter, r *http.Request) {
-		serveWs(hub, w, r)
-	})
-	http.Handle("/", http.FileServer(pkger.Dir("/web/static")))
 
 	// Start server
 	fmt.Printf("Listening on http://%v:%v\n", host, port)
-	log.Fatal(http.ListenAndServe(flagListen, nil))
+	log.Fatal(http.ListenAndServe(flagListen, newMux(hub)))
 }

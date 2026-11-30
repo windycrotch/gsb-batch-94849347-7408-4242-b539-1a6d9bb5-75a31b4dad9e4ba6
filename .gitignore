@@ -1,3 +1,7 @@
 armv6l/
 armv7l/
 pkged.go
+
+# Local build output
+/berrymse
+/berrymse.exe
