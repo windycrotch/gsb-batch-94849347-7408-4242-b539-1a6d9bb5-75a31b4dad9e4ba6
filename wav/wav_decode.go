@@ -88,28 +88,36 @@ func (s *stream) Read(p []byte) (int, error) {
 }
 
 func (s *stream) Seek(offset int64, whence int) (int64, error) {
+	// Seek is always relative to the logical data chunk, never to the
+	// underlying (buffered) position. The buffered reader may have prefetched
+	// bytes past the data we actually returned, so SeekCurrent has to be
+	// translated into an absolute position first.
+	cur := s.dataSize - s.remaining
+	var target int64
 	switch whence {
 	case io.SeekStart:
-		offset = offset + s.headerSize
+		target = offset
 	case io.SeekCurrent:
+		target = cur + offset
 	case io.SeekEnd:
-		offset = s.headerSize + s.dataSize + offset
-		whence = io.SeekStart
+		target = s.dataSize + offset
+	default:
+		return 0, fmt.Errorf("wav: invalid whence %d", whence)
 	}
-	n, err := s.src.Seek(offset, whence)
-	if err != nil {
-		return 0, err
-	}
-	if n-s.headerSize < 0 {
+	if target < 0 {
 		return 0, fmt.Errorf("wav: invalid offset")
 	}
-	s.remaining = s.dataSize - (n - s.headerSize)
-	// There could be a tail in wav file.
-	if s.remaining < 0 {
-		s.remaining = 0
-		return s.dataSize, nil
+	// There could be a tail (e.g. other chunks) after the data chunk. Seeking
+	// past the end of the data area is allowed, but it must not expose those
+	// trailing bytes: the position is clamped to the end of the data.
+	if target > s.dataSize {
+		target = s.dataSize
 	}
-	return n - s.headerSize, nil
+	if _, err := s.src.Seek(s.headerSize+target, io.SeekStart); err != nil {
+		return 0, err
+	}
+	s.remaining = s.dataSize - target
+	return target, nil
 }
 
 // Length returns the size of decoded stream in bytes.
@@ -152,8 +160,10 @@ func decode(src *bufiox.Reader) (audio.Decoded, error) {
 		return nil, errNotWAVE
 	}
 
-	// Read chunks
-	cfg := Config{HeaderSize: int64(len(b))}
+	// Read chunks. Only the 12-byte RIFF/WAVE prefix has been consumed so far,
+	// so the header size starts at 12 (it is the offset of the data chunk's
+	// first sample byte in the source).
+	cfg := Config{HeaderSize: 12}
 chunks:
 	for {
 		if _, err := src.ReadFull(b[:8]); err != nil {
