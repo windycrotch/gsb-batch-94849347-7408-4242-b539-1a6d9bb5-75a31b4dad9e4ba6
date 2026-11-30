@@ -212,10 +212,26 @@ func (p *H264Payloader) Payload(mtu uint16, payload []byte) [][]byte { //nolint:
 
 // H264Packet represents the H264 header that is stored in the payload of an RTP Packet.
 type H264Packet struct {
-	IsAVC     bool
+	IsAVC bool
+	// fuaBuffer accumulates the payloads of the FU-A fragments that belong to
+	// a single fragmented NAL unit. It is non-nil only while a reassembly is
+	// in progress, i.e. after a start fragment has been seen and before the
+	// matching end fragment is consumed or the sequence is discarded.
 	fuaBuffer []byte
+	// fuaStarted records whether the current reassembly has seen a start
+	// fragment (S bit set). It is needed because a fragment may carry an
+	// empty payload, in which case fuaBuffer alone cannot distinguish a
+	// started sequence from an idle one.
+	fuaStarted bool
 
 	videoDepacketizer
+}
+
+// resetFUA discards any in-progress FU-A reassembly. A failed reassembly must
+// never leak its partial bytes into the next one.
+func (p *H264Packet) resetFUA() {
+	p.fuaBuffer = nil
+	p.fuaStarted = false
 }
 
 func (p *H264Packet) doPackaging(buf, nalu []byte) []byte {
@@ -230,6 +246,23 @@ func (p *H264Packet) doPackaging(buf, nalu []byte) []byte {
 	buf = append(buf, nalu...)
 
 	return buf
+}
+
+// emitFUAPayload rebuilds the fragmented NAL unit from the accumulated FU-A
+// payloads, passes it through the configured packaging (Annex-B or AVC length
+// prefix) and resets the reassembly state. It is called only for a sequence
+// whose start fragment was received and whose end fragment just arrived, so
+// the returned NAL unit is guaranteed to consist of fragments of a single
+// frame.
+func (p *H264Packet) emitFUAPayload(fuaPacket []byte) ([]byte, error) {
+	naluRefIdc := fuaPacket[0] & naluRefIdcBitmask
+	fragmentedNaluType := fuaPacket[1] & naluTypeBitmask
+
+	nalu := append([]byte{}, naluRefIdc|fragmentedNaluType)
+	nalu = append(nalu, p.fuaBuffer...)
+	p.resetFUA()
+
+	return p.doPackaging(nil, nalu), nil
 }
 
 // IsDetectedFinalPacketInSequence returns true of the packet passed in has the
@@ -257,9 +290,16 @@ func (p *H264Packet) parseBody(payload []byte) ([]byte, error) { //nolint:cyclop
 	naluType := payload[0] & naluTypeBitmask
 	switch {
 	case naluType > 0 && naluType < 24:
+		// A complete NAL unit cannot belong to an in-progress FU-A sequence,
+		// so any half-reassembled frame is stale and must be dropped.
+		p.resetFUA()
+
 		return p.doPackaging(nil, payload), nil
 
 	case naluType == stapaNALUType:
+		// Same as a single NAL unit: an aggregation packet starts fresh.
+		p.resetFUA()
+
 		currOffset := int(stapaHeaderSize)
 		result := []byte{}
 		for currOffset < len(payload) {
@@ -290,21 +330,41 @@ func (p *H264Packet) parseBody(payload []byte) ([]byte, error) { //nolint:cyclop
 			return nil, errShortPacket
 		}
 
-		if p.fuaBuffer == nil {
-			p.fuaBuffer = []byte{}
+		isStart := payload[1]&fuStartBitmask != 0
+		isEnd := payload[1]&fuEndBitmask != 0
+
+		// A start fragment begins a new NAL unit. If another reassembly is
+		// still in progress (a fragment of it was lost, or fragments of two
+		// frames interleaved), the old partial data is discarded instead of
+		// being concatenated with the new frame.
+		if isStart {
+			p.resetFUA()
+			p.fuaStarted = true
+			p.fuaBuffer = append(p.fuaBuffer, payload[fuaHeaderSize:]...)
+
+			if isEnd {
+				// The whole NAL unit fits in a single FU-A packet.
+				return p.emitFUAPayload(payload)
+			}
+
+			return []byte{}, nil
+		}
+
+		// Every non-start fragment must belong to a sequence whose start
+		// fragment was received. A fragment arriving without a known start
+		// (the start fragment was lost, or it is an end fragment of an
+		// unknown frame) cannot be reassembled and must not produce bytes,
+		// nor be appended to an unrelated in-progress frame.
+		if !p.fuaStarted {
+			p.resetFUA()
+
+			return []byte{}, nil
 		}
 
 		p.fuaBuffer = append(p.fuaBuffer, payload[fuaHeaderSize:]...)
 
-		if payload[1]&fuEndBitmask != 0 {
-			naluRefIdc := payload[0] & naluRefIdcBitmask
-			fragmentedNaluType := payload[1] & naluTypeBitmask
-
-			nalu := append([]byte{}, naluRefIdc|fragmentedNaluType)
-			nalu = append(nalu, p.fuaBuffer...)
-			p.fuaBuffer = nil
-
-			return p.doPackaging(nil, nalu), nil
+		if isEnd {
+			return p.emitFUAPayload(payload)
 		}
 
 		return []byte{}, nil
