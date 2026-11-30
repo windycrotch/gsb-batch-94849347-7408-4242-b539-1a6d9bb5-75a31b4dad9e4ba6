@@ -1,0 +1,203 @@
+<p align="center">
+    <img src="https://vulnapi.cerberauth.com/logo-ascii-text-art.png" height="150" alt="vulnapi logo">
+</p>
+
+---
+
+[![Join Discord](https://img.shields.io/discord/1242773130137833493?label=Discord&style=for-the-badge)](https://www.cerberauth.com/community)
+[![GitHub Workflow Status](https://img.shields.io/github/actions/workflow/status/cerberauth/vulnapi/ci.yml?branch=main&label=core%20build&style=for-the-badge)](https://github.com/cerberauth/vulnapi/actions/workflows/ci.yml)
+![Latest version](https://img.shields.io/github/v/release/cerberauth/vulnapi?sort=semver&style=for-the-badge)
+[![Github Repo Stars](https://img.shields.io/github/stars/cerberauth/vulnapi?style=for-the-badge)](https://github.com/cerberauth/vulnapi)
+![License](https://img.shields.io/github/license/cerberauth/vulnapi?style=for-the-badge)
+
+# VulnAPI: An API Security Vulnerability Scanner
+
+VulnAPI is an Open-Source DAST designed to help you scan your APIs for common security vulnerabilities and weaknesses.
+
+By using this tool, you can detect and mitigate security vulnerabilities in your APIs before they are exploited by attackers.
+
+![Demo](demo.gif)
+
+## Installation
+
+Before making your first scan with VulnAPI, you have to download and install it. Please follow the instructions on the [Installation documentation](https://www.cerberauth.com/docs/vulnapi/installation/) page.
+
+## Documentation
+
+Before scanning, you can discover target API useful information by using the `discover` command.
+
+The Vulnerability Scanner CLI offers two methods for scanning APIs:
+* **Using Curl-like CLI**: This method involves directly invoking the CLI with parameters resembling curl commands.
+* **Using OpenAPI Contracts**: This method utilizes OpenAPI contracts to specify API endpoints for scanning.
+
+### Discover Command
+
+To discover target API useful information, leaked files and well-known path execute the following command:
+
+```bash
+vulnapi discover api [API_URL]
+```
+
+Example output:
+
+```bash
+|     TYPE      |                     URL                     |
+|---------------|---------------------------------------------|
+| OpenAPI       | http://localhost:5000/openapi.json          |
+| GraphQL       | http://localhost:5000/graphql               |
+| Well-Known    | http://localhost:8080/.well-known/jwks.json |
+| Exposed Files | http://localhost:8080/.env.dev              |
+
+| TECHNOLOGIE/SERVICE |     VALUE     |
+|---------------------|---------------|
+| Framework           | Flask:2.2.3   |
+| Language            | Python:3.7.17 |
+| Server              | Flask:2.2.3   |
+```
+
+### Using Curl-like CLI
+
+To perform a scan using the Curl-like CLI, execute the following command:
+
+```bash
+vulnapi scan curl [API_URL] [CURL_OPTIONS]
+```
+
+Replace `[API_URL]` with the URL of the API to scan, and `[CURL_OPTIONS]` with any additional curl options you wish to include.
+
+### Using OpenAPI Contracts
+
+To perform a scan using OpenAPI contracts, execute the following command:
+
+```bash
+echo "[JWT_TOKEN]" | vulnapi scan openapi [PATH_OR_URL_TO_OPENAPI_FILE] --token-stdin
+```
+
+Replace [PATH_OR_URL_TO_OPENAPI_FILE] with the path or the URL to the OpenAPI contract JSON file and [JWT_TOKEN] with the JWT token to use for authentication.
+
+### Using a Configuration File
+
+Describe the scan in a `vulnapi.yaml` file, then run `vulnapi scan`:
+
+```yaml
+version: 1
+target:
+  openapi: ./openapi.yaml
+identities:
+  default:
+    schemes:
+      "*": { env: JWT_TOKEN }
+```
+
+Secrets are only referenced from the file (`env`, `file`, `command` or `oauth2`). See the [configuration file reference](https://www.cerberauth.com/docs/vulnapi/reference/configuration-file/) for every setting.
+
+## Output
+
+The CLI provides detailed reports on any vulnerabilities detected during the scan. Below is an example of the output format:
+
+| TECHNOLOGIE/SERVICE |     VALUE     |
+|---------------------|---------------|
+| Framework           | Flask:2.2.3   |
+| Language            | Python:3.11.9 |
+| Server              | Flask:2.2.3   |
+
+
+Advice: There are some low-risk issues. It's advised to take a look.
+
+|          OPERATION           | RISK LEVEL | CVSS 4.0 SCORE |             OWASP              |         VULNERABILITY          |
+|------------------------------|------------|----------------|--------------------------------|--------------------------------|
+| GET /                        | Medium     |            5.1 | API8:2023 Security             | X-Frame-Options Header is      |
+|                              |            |                | Misconfiguration               | missing                        |
+|                              | Medium     |            5.1 | API8:2023 Security             | CORS Headers are missing       |
+|                              |            |                | Misconfiguration               |                                |
+|                              | Medium     |            5.1 | API8:2023 Security             | CSP frame-ancestors policy is  |
+|                              |            |                | Misconfiguration               | not set                        |
+|                              | Info       |            0.0 | API8:2023 Security             | X-Content-Type-Options Header  |
+|                              |            |                | Misconfiguration               | is missing                     |
+|                              | Info       |            0.0 | API8:2023 Security             | Operation May Accepts          |
+|                              |            |                | Misconfiguration               | Unauthenticated Requests       |
+|                              | Info       |            0.0 | API8:2023 Security             | HSTS Header is missing         |
+|                              |            |                | Misconfiguration               |                                |
+|                              | Info       |            0.0 | API8:2023 Security             | CSP Header is not set          |
+|                              |            |                | Misconfiguration               |                                |
+| GET /books/v1                | Medium     |            5.1 | API8:2023 Security             | CSP frame-ancestors policy is  |
+|                              |            |                | Misconfiguration               | not set                        |
+|                              | Medium     |            5.1 | API8:2023 Security             | X-Frame-Options Header is      |
+|                              |            |                | Misconfiguration               | missing                        |
+|                              | Medium     |            5.1 | API8:2023 Security             | CORS Headers are missing       |
+|                              |            |                | Misconfiguration               |                                |
+|                              | Info       |            0.0 | API8:2023 Security             | CSP Header is not set          |
+|                              |            |                | Misconfiguration               |                                |
+|                              | Info       |            0.0 | API8:2023 Security             | HSTS Header is missing         |
+|                              |            |                | Misconfiguration               |                                |
+|                              | Info       |            0.0 | API8:2023 Security             | X-Content-Type-Options Header  |
+|                              |            |                | Misconfiguration               | is missing                     |
+|                              | Info       |            0.0 | API8:2023 Security             | Operation May Accepts          |
+|                              |            |                | Misconfiguration               | Unauthenticated Requests 
+
+In this example, each line represents a detected vulnerability, severity level (critical), vulnerability type, affected operation (GET http://localhost:8080/), and a description of the vulnerability.
+
+## Vulnerabilities Detected
+
+All the vulnerabilities detected by the project are listed at this URL: [API Vulnerabilities Detected](https://www.cerberauth.com/docs/vulnapi/vulnerabilities?utm_source=github&utm_medium=readme).
+
+> More vulnerabilities and best practices will be added in future releases. If you have any suggestions or requests for additional vulnerabilities or best practices to be included, please feel free to open an issue or submit a pull request.
+
+## Proxy Support
+
+The scanner supports proxy configurations for scanning APIs behind a proxy server. To use a proxy, set the `HTTP_PROXY` or `HTTPS_PROXY` environment variables with the proxy URL.
+
+A command arg `--proxy` is also available to specify the proxy URL.
+
+## Additional Options
+
+The VulnAPI may support additional options for customizing scans or output formatting. Run `vulnapi -h` or `vulnapi help` command to view available options and their descriptions.
+
+## Telemetry
+
+The CLI collects anonymous usage data to help improve the tool: which command ran, the names (never the values) of the flags used, how the command exited and how long it took, the CLI version, OS and architecture, and basic resource usage, how often a command was mistyped (never what you typed), whether it crashed (never the crash message), plus a few counts and timings that never contain your input: the OpenAPI paths and operations scanned (by HTTP method), how many required header and cookie parameters they declare, the kinds of security scheme they use (with the bearer format when it is JWT) and whether the CLI supports them, how long it took to build the operations, how many operations each scan covers, which checks ran and on how many operations, the outcome of each check (passed, vulnerable, skipped or error, with the check's name and severity) and how many findings each scan reports by severity. Interactive runs also include a random install and session identifier, the shell and terminal emulator you run it in (from a fixed list) and whether its output is piped; runs in CI are fully anonymous. No tokens, targets, secrets or other input are collected. You can opt out of telemetry by passing the `--sqa-opt-out` flag, or by setting `DO_NOT_TRACK=1` (or `ARGVIO_DISABLED=1`).
+
+## Complete CLI Help
+
+To view the complete CLI help, execute the following command:
+
+```bash
+vulnapi -h
+```
+
+Here is the output of the help command:
+
+```bash
+vulnapi
+
+Usage:
+  vulnapi [command]
+
+Available Commands:
+  completion  Generate the autocompletion script for the specified shell
+  help        Help about any command
+  jwt         Generate JWT tokens
+  scan        API Scan
+  serve       Start the server
+
+Flags:
+  -h, --help          help for vulnapi
+      --sqa-opt-out   Opt out of sending anonymous usage statistics and crash reports to help improve the tool
+
+Use "vulnapi [command] --help" for more information about a command.
+```
+
+## Disclaimer
+
+This scanner is provided for educational and informational purposes only. It should not be used for malicious purposes or to attack any system without proper authorization. Always respect the security and privacy of others.
+
+## Thanks
+
+This project used the following open-source libraries:
+* [jwtop](https://github.com/cerberauth/jwtop)
+* [SecLists](https://github.com/danielmiessler/SecLists)
+* [projectdiscovery/wappalyzergo](https://github.com/projectdiscovery/wappalyzergo)
+
+## License
+
+This repository is licensed under the [MIT License](https://github.com/cerberauth/vulnapi/blob/main/LICENSE) @ [CerberAuth](https://www.cerberauth.com/). You are free to use, modify, and distribute the contents of this repository for educational and testing purposes.
