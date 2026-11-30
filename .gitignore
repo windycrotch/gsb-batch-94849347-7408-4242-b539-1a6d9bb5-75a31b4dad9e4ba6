@@ -1,0 +1,27 @@
+# Binaries
+/pg-warehouse
+*.exe
+*.out
+*.test
+
+# DuckDB files
+*.duckdb
+*.duckdb.wal
+
+# Output files
+out/
+*.parquet
+
+# Go
+vendor/
+
+# IDE
+.idea/
+.vscode/
+*.swp
+
+# OS
+.DS_Store
+
+# Claude Code local settings
+.claude/
