@@ -1,15 +1,13 @@
 package main
 
-var rangeStartOffset int32
-
+// Game Boy DMG screen geometry and 2BPP tile geometry.
 const (
-	width           = 8
-	bitDepth        = 2
-	rangeLength     = 16
-	gbScreenXRes    = 160
-	gbScreenYRes    = 144
-	pixelsPerScreen = gbScreenXRes * gbScreenYRes
-	pixelsPerTile   = 8 * 8
-	tilesPerRow     = gbScreenXRes / 8
-	tilesPerCol     = gbScreenYRes / 8
+	width        = 8
+	height       = 8
+	rangeLength  = 16 // one 8x8 2BPP tile is exactly 16 bytes
+	gbScreenXRes = 160
+	gbScreenYRes = 144
+	tilesPerRow  = gbScreenXRes / width
+	tilesPerCol  = gbScreenYRes / height
+	maxShiftX    = 7
 )

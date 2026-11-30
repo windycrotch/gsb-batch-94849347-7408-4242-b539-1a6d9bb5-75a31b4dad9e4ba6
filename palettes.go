@@ -3,8 +3,6 @@ package main
 import (
 	"fmt"
 	"image"
-	"image/color"
-	"os"
 )
 
 const (
@@ -44,36 +42,27 @@ var Palettes = [][][]byte{
 	},
 }
 
-// GetPaletteColour returns the colour based on the colour index and the currently
-// selected palette.
-func GetPaletteColour(index byte, palette byte) (uint8, uint8, uint8) {
-	col := Palettes[palette][index]
-	r, g, b := col[0], col[1], col[2]
-
-	return r, g, b
+// validateImageModel makes sure the decoded screenshot is one of the 8-bit
+// raster models produced by a PNG of a DMG screenshot. Decoded images never
+// carry a color.Model that is safe to compare with "==" (modelFunc values are
+// incomparable func values on some Go releases), so the concrete image type is
+// checked instead.
+func validateImageModel(img image.Image) error {
+	switch img.(type) {
+	case *image.RGBA, *image.NRGBA, *image.Gray, *image.Paletted:
+		return nil
+	default:
+		return fmt.Errorf("unsupported image color model %T; provide a 160x144 PNG screenshot using the DMG palette", img)
+	}
 }
 
-func checkColor(imData image.Image) {
-	// Make sure it is 32-bit RGBA color, each R,G,B, A component requires 8-bits
-	if imData.ColorModel() != color.RGBAModel {
-		fmt.Println("Not RGBA")
-		fmt.Println("Color model:", imData.ColorModel())
-
-		switch imData.ColorModel() {
-		case color.RGBAModel: // 32-bit RGBA color, each R,G,B, A component requires 8-bits
-			fmt.Println("RGBA")
-		case color.GrayModel: // 8-bit grayscale
-			fmt.Println("Gray")
-		case color.NRGBAModel: // 32-bit non-alpha-premultiplied RGB color, each R,G,B component requires 8-bits
-			fmt.Println("NRGBA")
-		case imData.ColorModel(): // 32-bit non-alpha-premultiplied YCbCr color, each Y,Cb,Cr component requires 8-bits
-			fmt.Println("NYCbCrA")
-		case color.YCbCrModel: // 24-bit YCbCr color, each Y,Cb,Cr component requires 8-bits
-			fmt.Println("YCbCr")
-		default:
-			fmt.Println("Unknown")
-		}
-
-		os.Exit(1)
+// validateScreenshotGeometry enforces the native Game Boy resolution.
+func validateScreenshotGeometry(img image.Image) error {
+	b := img.Bounds()
+	if b.Dx() != gbScreenXRes || b.Dy() != gbScreenYRes {
+		return fmt.Errorf("screenshot must be %dx%d pixels, got %dx%d",
+			gbScreenXRes, gbScreenYRes, b.Dx(), b.Dy())
 	}
+
+	return validateImageModel(img)
 }

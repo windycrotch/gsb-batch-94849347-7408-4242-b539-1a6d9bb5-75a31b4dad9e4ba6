@@ -23,7 +23,8 @@ var Commit = func() string {
 type args struct {
 	Rom        string `arg:"positional,required" help:"Path to the ROM file"`
 	Screenshot string `arg:"required,--img" help:"path of in-game screenshot" placeholder:"<SCREENSHOT>"`
-	Output     string `arg:"--output" help:"output file" default:"out.png" placeholder:"<FILE>"`
+	Output     string `arg:"--output" help:"output file prefix; .png extension is preserved" default:"out.png" placeholder:"<FILE>"`
+	Parallel   bool   `arg:"--parallel" help:"scan the eight horizontal shifts concurrently (default: serial)"`
 }
 
 func (args) Description() string {
@@ -35,46 +36,64 @@ func (args) Version() string {
 }
 
 func main() {
+	if err := run(os.Args[1:]); err != nil {
+		fmt.Fprintln(os.Stderr, "error:", err)
+		os.Exit(1)
+	}
+}
+
+func run(cliArgs []string) error {
 	var userInput args
 
-	arg.MustParse(&userInput)
-
-	outputFilename := userInput.Output
-	screenshot := userInput.Screenshot
-
-	path := userInput.Rom
-	if path == "" {
-		fmt.Println("No ROM specified!")
-		os.Exit(1)
+	parser, err := arg.NewParser(arg.Config{}, &userInput)
+	if err != nil {
+		return fmt.Errorf("invalid argument configuration: %w", err)
 	}
 
-	romBytes, errReadFile := os.ReadFile(path)
-	if errReadFile != nil {
-		fmt.Println(errReadFile)
-		os.Exit(1)
+	if err := parser.Parse(cliArgs); err != nil {
+		return fmt.Errorf("invalid arguments: %w", err)
 	}
 
-	// loop from 0 to 7
-	var locations [][]string
-	for i := 0; i < 8; i++ {
-		locations = append(locations, getTiles(screenshot, romBytes, i))
+	if userInput.Rom == "" {
+		return fmt.Errorf("no ROM specified")
 	}
 
-	// Create a slice of all the addresses
-	var allAddresses []string
-	for _, location := range locations {
-		allAddresses = append(allAddresses, location...)
+	// Validate every input and the output destination before producing any
+	// output file, so an invalid invocation leaves the output directory
+	// untouched apart from having stale temp files swept away.
+	img, err := loadScreenshot(userInput.Screenshot)
+	if err != nil {
+		return err
 	}
 
-	uniqueAddresses := removeDuplicateString(allAddresses)
+	rom, err := loadROM(userInput.Rom)
+	if err != nil {
+		return err
+	}
 
-	for i, address := range uniqueAddresses {
-		// for every address, get the tile and save it to disk
-		//tile := romBytes[convertHexToInt32(address) : convertHexToInt32(address)+16]
-		//fmt.Printf("Address: %s, Tile: %v\n", address, hex.EncodeToString(tile))
-		if err := processTile(i, address, outputFilename, romBytes, rangeLength, width, bitDepth); err != nil {
-			fmt.Println(err)
-			os.Exit(1)
+	if _, err := prepareOutputDirectory(userInput.Output); err != nil {
+		return err
+	}
+
+	results, err := runScans(img, rom, pipelineConfig{parallel: userInput.Parallel})
+	if err != nil {
+		return err
+	}
+
+	// Deterministic, order-independent logging: one record per shift in 0..7.
+	logShiftRecords(results)
+
+	// Merge every scan by ROM byte offset: one output file per unique offset.
+	offsets := mergeOffsets(results)
+
+	for _, offset := range offsets {
+		if err := processTile(userInput.Output, offset, rom); err != nil {
+			return err
 		}
 	}
+
+	fmt.Printf("done: %d unique tile file(s) written with prefix %q\n",
+		len(offsets), userInput.Output)
+
+	return nil
 }

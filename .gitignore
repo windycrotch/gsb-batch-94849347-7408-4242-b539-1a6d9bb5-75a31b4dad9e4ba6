@@ -1,3 +1,5 @@
 gbgraphics
+gbgraphics.exe
+*.exe
 .DS_Store
 .idea/

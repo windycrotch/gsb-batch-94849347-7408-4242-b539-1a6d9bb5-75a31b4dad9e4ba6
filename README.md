@@ -9,15 +9,15 @@ to create the canonical game asset and then export it as a PNG file.
 
 ```bash
 GBGraphics - extract graphics from Gameboy ROM using a screenshot
-git commit 6e5708bd3fe042b3f035d8182edbe1f7b61a8e14
-Usage: gbgraphics --img SCREENSHOT [--output FILE] ROM
+Usage: gbgraphics --img SCREENSHOT [--output FILE] [--parallel] ROM
 
 Positional arguments:
 ROM                    Path to the ROM file
 
 Options:
 --img SCREENSHOT     path of in-game screenshot
---output FILE        output file [default: out.png]
+--output FILE        output file prefix; the .png extension is preserved [default: out.png]
+--parallel           scan the eight horizontal shifts concurrently (default: serial)
 --help, -h           display this help and exit
 --version            display version and exit
 ```
@@ -27,14 +27,53 @@ Options:
 $ ./gbgraphics --img screen.png pokemon.gb
 ```
 
-Output:
+For each unique ROM byte offset one PNG is written. The file name is derived
+from the `--output` prefix and the hexadecimal ROM offset, so distinct offsets
+can never overwrite each other:
 
 ```
-'00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00' (Found at location 0xBE) converted to 'out_0.png'
-[... omitted for brevity ...]
-'00 00 60 60 0F 0E 6D 6D 6D 6D 6D 6D 00 00 00 00' (Found at location 0x121D8) converted to 'out_97.png'
-'00 00 00 00 78 38 60 60 63 63 7B 3B 00 00 00 00' (Found at location 0x121E8) converted to 'out_98.png'
+shift 0: 131 unique ROM offset(s)
+shift 1: 3 unique ROM offset(s) (133 screenshot tile(s) not found in ROM)
+...
+tile at ROM offset 0x00000040 written to out_00000040.png
+tile at ROM offset 0x00000050 written to out_00000050.png
+...
+done: 133 unique tile file(s) written with prefix "out.png"
 ```
+
+### Determinism guarantees
+
+The result of a run depends only on the screenshot and the ROM contents:
+
+- The screenshot is sliced on the 8x8 grid for every horizontal shift 0..7;
+  the incomplete rightmost column group of a shifted grid is dropped instead
+  of being read out of bounds.
+- Tiles are deduplicated by pixel equivalence, including horizontal and
+  vertical flips, before being encoded to 2BPP and located in the ROM. A tile
+  flipped on screen therefore matches the same ROM region as its original.
+- Matches are merged **by ROM byte offset**: one offset always produces exactly
+  one output file, no matter how many shifts or screenshot tiles reference it.
+- Output files are named `<prefix>_<OFFSET in 8 hex digits>.png`; different
+  offsets never share a name, and the output directory does not influence the
+  file set or per-file content.
+- `--parallel` schedules the eight shift scans in a worker pool, but results
+  are collected back into shift order. The written file set, the ROM offset
+  each file represents and the per-shift log are byte-identical to a serial
+  run (verified by `go test -race`).
+- Every PNG is written atomically (temporary file plus rename), and stale
+  temporary files from an earlier crashed run are removed up front, so
+  re-running after a failure reproduces a successful run with no leftovers.
+
+### Validation and error handling
+
+The program exits with a non-zero status and a readable error, without leaving
+an empty or half-written PNG, when:
+
+- the screenshot is not a 160x144 PNG or uses an unsupported color model,
+- the ROM is missing, empty or shorter than a single 16-byte tile,
+- a match near the end of the ROM would read past the last byte, or
+- the output directory is missing, is not a directory or is not writable.
+
 
 Screenshot (`screen.png`) used in this example, taken from my modified GoBoy emulator:
 
