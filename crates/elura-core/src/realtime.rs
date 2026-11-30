@@ -135,6 +135,11 @@ pub trait RoomObserver<C, S>: Send + Sync + 'static {
     async fn snapshot(&self, _tick: Tick, _snapshot: &S, _hash: StateHash) -> Result<()> {
         Ok(())
     }
+    /// Reports the inclusive Tick range that was deterministically replayed.
+    ///
+    /// The callback runs after the replay finished, so every `snapshot`
+    /// notification for the same range is delivered after this call. Snapshots
+    /// produced while replaying are never observed as confirmations.
     async fn rollback(&self, _from: u64, _through: u64) -> Result<()> {
         Ok(())
     }
@@ -196,6 +201,22 @@ struct Submitted<T> {
     command: Command<T>,
 }
 
+/// One late command accepted for a rollback replay but not yet committed.
+struct LateInput<T> {
+    target: u64,
+    command: Command<T>,
+}
+
+/// Commands that arrived after their target Tick had already been simulated.
+struct LateBatch<T> {
+    /// Earliest affected Tick, i.e. the first Tick that must be replayed.
+    from: u64,
+    /// Accepted commands in arrival order.
+    inputs: Vec<LateInput<T>>,
+    /// Highest staged sequence per player, committed only when replay succeeds.
+    sequences: HashMap<PlayerKey, u64>,
+}
+
 #[derive(Clone)]
 struct Scheduled<T> {
     target: u64,
@@ -234,6 +255,11 @@ struct Runtime<C, S> {
     sequences: HashMap<PlayerKey, u64>,
     order: u64,
     initialized: bool,
+    /// Set when a rollback cannot restore a trustworthy state.
+    ///
+    /// Once poisoned, the room refuses every later tick instead of advancing a
+    /// partially replayed simulation.
+    poisoned: bool,
 }
 
 pub struct Room<S: AuthoritativeSimulation> {
@@ -284,6 +310,7 @@ impl<S: AuthoritativeSimulation> Room<S> {
                 sequences: HashMap::new(),
                 order: 0,
                 initialized: false,
+                poisoned: false,
             }),
             sender,
             snapshots,
@@ -422,14 +449,15 @@ impl<S: AuthoritativeSimulation> Room<S> {
 
     async fn advance_inner(&self) -> Result<()> {
         let mut runtime = self.runtime.lock().await;
+        if runtime.poisoned {
+            return Err(Error::Unavailable);
+        }
         let mut simulation = self.simulation.lock().await;
         self.initialize(&mut runtime, &simulation).await?;
-        let late = self.drain(&mut runtime);
-        let current = self.current_tick();
-        if let Some(from) = late {
-            self.resimulate(&mut runtime, &mut simulation, from, current)
-                .await?
+        if let Some(late) = self.drain(&mut runtime) {
+            self.resimulate(&mut runtime, &mut simulation, late).await?
         }
+        let current = self.current_tick();
         let number = current + 1;
         let tick = self.tick(number);
         let mut commands = Vec::new();
@@ -482,42 +510,7 @@ impl<S: AuthoritativeSimulation> Room<S> {
         self.current.store(number, AtomicOrdering::Release);
         self.counters.ticks.fetch_add(1, AtomicOrdering::Relaxed);
         if number.is_multiple_of(self.config.snapshot_interval) {
-            self.snapshots.send_replace(Some(snapshot.clone()));
-            if let Some(o) = &self.observer
-                && let Err(error) = o.snapshot(tick, &snapshot, hash).await
-            {
-                self.counters
-                    .observer_errors
-                    .fetch_add(1, AtomicOrdering::Relaxed);
-                tracing::warn!(room_id = %self.id, tick = number, %error, "Realtime snapshot observer failed");
-            }
-            if let Some(publisher) = &self.publisher {
-                let publication = publisher.publish(Snapshot {
-                    room_id: self.id.clone(),
-                    tick: number,
-                    elapsed: tick.elapsed,
-                    state: snapshot.clone(),
-                    state_hash: hash,
-                });
-                match tokio::time::timeout(self.config.publish_timeout, publication).await {
-                    Ok(Ok(())) => {
-                        self.counters
-                            .published
-                            .fetch_add(1, AtomicOrdering::Relaxed);
-                    }
-                    Ok(Err(error)) => {
-                        self.counters
-                            .publication_errors
-                            .fetch_add(1, AtomicOrdering::Relaxed);
-                        tracing::warn!(room_id = %self.id, tick = number, %error, "Realtime snapshot publication failed");
-                    }
-                    Err(_) => {
-                        self.counters
-                            .publication_errors
-                            .fetch_add(1, AtomicOrdering::Relaxed);
-                    }
-                }
-            }
+            self.publish_snapshot(tick, &snapshot, hash).await;
         }
         let through = number.saturating_sub(self.config.rollback_window_ticks);
         if through > self.finalized_tick() {
@@ -549,13 +542,19 @@ impl<S: AuthoritativeSimulation> Room<S> {
         }
         Ok(())
     }
-    fn drain(&self, r: &mut Runtime<S::Command, S::Snapshot>) -> Option<u64> {
+    fn drain(&self, r: &mut Runtime<S::Command, S::Snapshot>) -> Option<LateBatch<S::Command>> {
         let current = self.current_tick();
-        let mut late = None;
+        let finalized = self.finalized_tick();
+        let mut late: Option<LateBatch<S::Command>> = None;
+        let mut staged: HashMap<u64, usize> = HashMap::new();
         while let Ok(input) = r.receiver.try_recv() {
             self.counters.received.fetch_add(1, AtomicOrdering::Relaxed);
             let last = r.sequences.get(&input.command.player).copied().unwrap_or(0);
-            if input.command.sequence <= last {
+            let staged_last = late
+                .as_ref()
+                .and_then(|batch| batch.sequences.get(&input.command.player).copied())
+                .unwrap_or(0);
+            if input.command.sequence <= last.max(staged_last) {
                 self.counters
                     .duplicates
                     .fetch_add(1, AtomicOrdering::Relaxed);
@@ -563,15 +562,46 @@ impl<S: AuthoritativeSimulation> Room<S> {
             }
             if input.target <= current {
                 self.counters.late.fetch_add(1, AtomicOrdering::Relaxed);
-                if let Some(record) = r.history.get_mut(&input.target)
-                    && record.commands.len() < self.config.max_commands_per_tick
+                // A Tick that already left the rollback window can no longer be replayed.
+                let staged_here = staged.get(&input.target).copied().unwrap_or(0);
+                let existing = r
+                    .history
+                    .get(&input.target)
+                    .map_or(0, |record| record.commands.len());
+                if input.target <= finalized
+                    || existing + staged_here >= self.config.max_commands_per_tick
                 {
-                    r.sequences
-                        .insert(input.command.player, input.command.sequence);
-                    record.commands.push(input.command);
-                    late = Some(late.map_or(input.target, |v: u64| v.min(input.target)))
-                } else {
                     self.counters.rejected.fetch_add(1, AtomicOrdering::Relaxed);
+                    continue;
+                }
+                staged.insert(input.target, staged_here + 1);
+                match &mut late {
+                    Some(batch) => {
+                        batch.from = batch.from.min(input.target);
+                        batch
+                            .sequences
+                            .entry(input.command.player)
+                            .and_modify(|sequence| {
+                                *sequence = (*sequence).max(input.command.sequence)
+                            })
+                            .or_insert(input.command.sequence);
+                        batch.inputs.push(LateInput {
+                            target: input.target,
+                            command: input.command,
+                        });
+                    }
+                    None => {
+                        let player = input.command.player;
+                        let sequence = input.command.sequence;
+                        late = Some(LateBatch {
+                            from: input.target,
+                            inputs: vec![LateInput {
+                                target: input.target,
+                                command: input.command,
+                            }],
+                            sequences: HashMap::from([(player, sequence)]),
+                        });
+                    }
                 }
             } else if r.pending.len() >= self.config.max_pending_commands {
                 self.counters.rejected.fetch_add(1, AtomicOrdering::Relaxed);
@@ -592,54 +622,148 @@ impl<S: AuthoritativeSimulation> Room<S> {
         &self,
         r: &mut Runtime<S::Command, S::Snapshot>,
         s: &mut S,
-        from: u64,
-        through: u64,
+        late: LateBatch<S::Command>,
     ) -> Result<()> {
-        let base = from
-            .checked_sub(1)
-            .ok_or_else(|| Error::InvalidConfig("rollback target".into()))?;
-        let checkpoint = r
+        let from = late.from;
+        let through = self.current_tick();
+        // The pre-rollback state that must survive a failed rollback.
+        let pre = r
+            .history
+            .get(&through)
+            .map(|record| record.snapshot.clone());
+        let Some(base) = from.checked_sub(1) else {
+            return self
+                .rollback_failed(
+                    r,
+                    s,
+                    pre,
+                    false,
+                    Error::InvalidConfig("rollback target".into()),
+                )
+                .await;
+        };
+        let Some(checkpoint) = r
             .history
             .get(&base)
-            .ok_or_else(|| Error::InvalidConfig("rollback window".into()))?;
-        if !checkpoint
-            .hash
-            .matches(&self.encode(s, &checkpoint.snapshot)?)
-        {
-            return Err(Error::InvalidFrame("checkpoint corrupted".into()));
+            .map(|record| (record.snapshot.clone(), record.hash))
+        else {
+            return self
+                .rollback_failed(
+                    r,
+                    s,
+                    pre,
+                    false,
+                    Error::InvalidConfig("rollback window".into()),
+                )
+                .await;
+        };
+        match self.encode(&*s, &checkpoint.0) {
+            Ok(bytes) if checkpoint.1.matches(&bytes) => {}
+            _ => {
+                return self
+                    .rollback_failed(
+                        r,
+                        s,
+                        pre,
+                        false,
+                        Error::InvalidFrame("checkpoint corrupted".into()),
+                    )
+                    .await;
+            }
         }
-        if let Err(error) = s
-            .restore(self.tick(base), checkpoint.snapshot.clone())
-            .await
-        {
-            self.counters
-                .rollback_failures
-                .fetch_add(1, AtomicOrdering::Relaxed);
-            return Err(error);
+        if let Err(error) = s.restore(self.tick(base), checkpoint.0).await {
+            return self.rollback_failed(r, s, pre, true, error).await;
         }
-        let verified = s.snapshot(self.tick(base)).await?;
-        if !checkpoint.hash.matches(&self.encode(s, &verified)?) {
-            return Err(Error::InvalidFrame("restore mismatch".into()));
+        let restored = match s.snapshot(self.tick(base)).await {
+            Ok(restored) => restored,
+            Err(error) => return self.rollback_failed(r, s, pre, true, error).await,
+        };
+        let restored_ok = self
+            .encode(&*s, &restored)
+            .is_ok_and(|bytes| checkpoint.1.matches(&bytes));
+        if !restored_ok {
+            return self
+                .rollback_failed(
+                    r,
+                    s,
+                    pre,
+                    true,
+                    Error::InvalidFrame("restore mismatch".into()),
+                )
+                .await;
         }
+
+        let mut additions: HashMap<u64, Vec<Command<S::Command>>> = HashMap::new();
+        for input in late.inputs {
+            additions
+                .entry(input.target)
+                .or_default()
+                .push(input.command);
+        }
+        // Replay into a staging area. Tick history, subscriptions and
+        // finalization stay untouched until the whole range succeeds, so no
+        // intermediate snapshot can look like a confirmed Tick.
+        let mut replayed = Vec::with_capacity((through - from + 1) as usize);
         for number in from..=through {
-            let commands = r
-                .history
-                .get(&number)
-                .ok_or_else(|| Error::InvalidConfig("rollback history".into()))?
-                .commands
-                .clone();
-            for command in commands {
-                s.apply(command).await?
+            let Some(record) = r.history.get(&number) else {
+                return self
+                    .rollback_failed(
+                        r,
+                        s,
+                        pre,
+                        true,
+                        Error::InvalidConfig("rollback history".into()),
+                    )
+                    .await;
+            };
+            let mut commands = record.commands.clone();
+            // Original commands previously applied successfully, so any failure
+            // now means the simulation cannot reproduce its own history.
+            for command in &commands {
+                if let Err(error) = s.apply(command.clone()).await {
+                    return self.rollback_failed(r, s, pre, true, error).await;
+                }
+            }
+            // Newly arrived late commands follow punctual semantics: one the
+            // simulation rejects is dropped and counted, not fatal.
+            if let Some(extra) = additions.get(&number) {
+                for command in extra {
+                    match s.apply(command.clone()).await {
+                        Ok(()) => {
+                            self.counters.applied.fetch_add(1, AtomicOrdering::Relaxed);
+                            commands.push(command.clone());
+                        }
+                        Err(_) => {
+                            self.counters.rejected.fetch_add(1, AtomicOrdering::Relaxed);
+                        }
+                    }
+                }
             }
             let tick = self.tick(number);
-            s.step(tick).await?;
-            let (snapshot, hash) = self.capture(s, tick).await?;
-            let record = r
-                .history
-                .get_mut(&number)
-                .ok_or_else(|| Error::InvalidConfig("rollback history".into()))?;
-            record.snapshot = snapshot;
-            record.hash = hash;
+            if let Err(error) = s.step(tick).await {
+                return self.rollback_failed(r, s, pre, true, error).await;
+            }
+            let (snapshot, hash) = match self.capture(s, tick).await {
+                Ok(captured) => captured,
+                Err(error) => return self.rollback_failed(r, s, pre, true, error).await,
+            };
+            replayed.push((number, commands, snapshot, hash));
+        }
+
+        for (number, commands, snapshot, hash) in replayed {
+            if let Some(record) = r.history.get_mut(&number) {
+                record.commands = commands;
+                record.snapshot = snapshot;
+                record.hash = hash;
+            }
+        }
+        // Staged sequences become authoritative only now that the replay
+        // committed, so a failed rollback cannot burn a player's sequence.
+        // Never lower a sequence already advanced by a future-targeted input in
+        // the same drain.
+        for (player, sequence) in late.sequences {
+            let entry = r.sequences.entry(player).or_insert(0);
+            *entry = (*entry).max(sequence);
         }
         self.counters
             .rollbacks
@@ -647,9 +771,6 @@ impl<S: AuthoritativeSimulation> Room<S> {
         self.counters
             .resimulated
             .fetch_add(through - from + 1, AtomicOrdering::Relaxed);
-        if let Some(publisher) = &self.publisher {
-            publisher.force_keyframe();
-        }
         if let Some(o) = &self.observer
             && let Err(error) = o.rollback(from, through).await
         {
@@ -658,7 +779,100 @@ impl<S: AuthoritativeSimulation> Room<S> {
                 .fetch_add(1, AtomicOrdering::Relaxed);
             tracing::warn!(room_id = %self.id, %error, "Realtime rollback observer failed");
         }
+        // The corrected snapshots for the replayed range become confirmable now
+        // that the rollback is complete.
+        for number in from..=through {
+            if !number.is_multiple_of(self.config.snapshot_interval) {
+                continue;
+            }
+            let Some((snapshot, hash)) = r
+                .history
+                .get(&number)
+                .map(|record| (record.snapshot.clone(), record.hash))
+            else {
+                continue;
+            };
+            self.publish_snapshot(self.tick(number), &snapshot, hash)
+                .await;
+        }
+        if let Some(publisher) = &self.publisher {
+            publisher.force_keyframe();
+        }
         Ok(())
+    }
+    /// Emits one confirmed Tick snapshot to watchers, observers and the publisher.
+    ///
+    /// Rollback replays call this only after the whole range committed so a
+    /// subscriber never observes an intermediate snapshot as confirmation.
+    async fn publish_snapshot(&self, tick: Tick, snapshot: &S::Snapshot, hash: StateHash) {
+        self.snapshots.send_replace(Some(snapshot.clone()));
+        if let Some(o) = &self.observer
+            && let Err(error) = o.snapshot(tick, snapshot, hash).await
+        {
+            self.counters
+                .observer_errors
+                .fetch_add(1, AtomicOrdering::Relaxed);
+            tracing::warn!(room_id = %self.id, tick = tick.number, %error, "Realtime snapshot observer failed");
+        }
+        let Some(publisher) = &self.publisher else {
+            return;
+        };
+        let publication = publisher.publish(Snapshot {
+            room_id: self.id.clone(),
+            tick: tick.number,
+            elapsed: tick.elapsed,
+            state: snapshot.clone(),
+            state_hash: hash,
+        });
+        match tokio::time::timeout(self.config.publish_timeout, publication).await {
+            Ok(Ok(())) => {
+                self.counters
+                    .published
+                    .fetch_add(1, AtomicOrdering::Relaxed);
+            }
+            Ok(Err(error)) => {
+                self.counters
+                    .publication_errors
+                    .fetch_add(1, AtomicOrdering::Relaxed);
+                tracing::warn!(room_id = %self.id, tick = tick.number, %error, "Realtime snapshot publication failed");
+            }
+            Err(_) => {
+                self.counters
+                    .publication_errors
+                    .fetch_add(1, AtomicOrdering::Relaxed);
+            }
+        }
+    }
+    /// Records a failed rollback and restores the pre-rollback state when possible.
+    ///
+    /// A failed rollback must never leave the simulation on a partially replayed
+    /// Tick. When the pre-rollback snapshot is available it is restored and later
+    /// Ticks continue from that intact state; otherwise the room is poisoned and
+    /// every later [`Room::advance`] is refused.
+    async fn rollback_failed(
+        &self,
+        r: &mut Runtime<S::Command, S::Snapshot>,
+        s: &mut S,
+        pre: Option<S::Snapshot>,
+        mutated: bool,
+        error: Error,
+    ) -> Result<()> {
+        self.counters
+            .rollback_failures
+            .fetch_add(1, AtomicOrdering::Relaxed);
+        let restored = match (mutated, pre) {
+            (false, _) => true,
+            (true, Some(snapshot)) => s
+                .restore(self.tick(self.current_tick()), snapshot)
+                .await
+                .is_ok(),
+            (true, None) => false,
+        };
+        if !restored {
+            // A partially replayed state is untrustworthy; refuse all further Ticks.
+            r.poisoned = true;
+        }
+        Err(error)
     }
     async fn capture(&self, s: &S, tick: Tick) -> Result<(S::Snapshot, StateHash)> {
         let result = async {
@@ -812,6 +1026,292 @@ mod tests {
         room.advance().await.unwrap();
         assert_eq!(room.stats().rollbacks_completed, 1);
         assert_eq!(room.snapshots.borrow().as_ref().unwrap().i, 10);
+    }
+
+    /// Records every observer callback in order for one room under test.
+    #[derive(Default)]
+    struct Recorder {
+        events: std::sync::Mutex<Vec<RecorderEvent>>,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    enum RecorderEvent {
+        Snapshot(u64, i64),
+        Rollback(u64, u64),
+    }
+
+    impl Recorder {
+        fn push(&self, event: RecorderEvent) {
+            self.events.lock().unwrap().push(event);
+        }
+
+        fn take(&self) -> Vec<RecorderEvent> {
+            std::mem::take(&mut *self.events.lock().unwrap())
+        }
+    }
+
+    #[async_trait]
+    impl RoomObserver<Add, State> for Recorder {
+        async fn snapshot(&self, tick: Tick, snapshot: &State, _hash: StateHash) -> Result<()> {
+            self.push(RecorderEvent::Snapshot(tick.number, snapshot.i));
+            Ok(())
+        }
+
+        async fn rollback(&self, from: u64, through: u64) -> Result<()> {
+            self.push(RecorderEvent::Rollback(from, through));
+            Ok(())
+        }
+    }
+
+    fn recorder_room(recorder: Arc<Recorder>, config: RoomConfig) -> Room<Sim> {
+        Room::with_observer(
+            "r",
+            config,
+            Sim(State { i: 0 }),
+            Some(recorder as Arc<dyn RoomObserver<Add, State>>),
+        )
+        .unwrap()
+    }
+
+    fn add(player_id: i64, sequence: u64, value: i64) -> Command<Add> {
+        Command {
+            player: player(player_id),
+            sequence,
+            value: Add(value),
+        }
+    }
+
+    #[tokio::test]
+    async fn rollback_reports_range_replays_cleanly_and_reemits_confirmations() {
+        let recorder = Arc::new(Recorder::default());
+        let room = recorder_room(
+            recorder.clone(),
+            RoomConfig {
+                input_delay_ticks: 0,
+                rollback_window_ticks: 4,
+                snapshot_interval: 1,
+                ..Default::default()
+            },
+        );
+
+        // Advance three ticks, with one on-time command at tick one.
+        room.try_submit_at(1, add(1, 1, 2)).unwrap();
+        room.advance().await.unwrap();
+        room.advance().await.unwrap();
+        room.advance().await.unwrap();
+        // tick 1 = 2 + 1 = 3, tick 2 = 4, tick 3 = 5.
+        assert_eq!(room.snapshots.borrow().as_ref().unwrap().i, 5);
+        recorder.take();
+
+        // A late command for tick two triggers a replay of ticks 2..=3.
+        room.try_submit_at(2, add(2, 1, 5)).unwrap();
+        room.advance().await.unwrap();
+        // Replay from the tick-one checkpoint: tick 2 = 3 + 5 + 1 = 9,
+        // tick 3 = 10, then the fresh tick four = 11.
+        assert_eq!(room.current_tick(), 4);
+        assert_eq!(room.stats().rollbacks_completed, 1);
+        assert_eq!(room.stats().ticks_resimulated, 2);
+        assert_eq!(room.snapshots.borrow().as_ref().unwrap().i, 11);
+
+        let events = recorder.take();
+        let rollback = events
+            .iter()
+            .position(|event| *event == RecorderEvent::Rollback(2, 3))
+            .expect("rollback range reported");
+        // Every snapshot callback after the rollback belongs to confirmed Ticks
+        // one at a time: 2, 3, then the fresh tick 4.
+        assert_eq!(
+            &events[rollback + 1..],
+            &[
+                RecorderEvent::Snapshot(2, 9),
+                RecorderEvent::Snapshot(3, 10),
+                RecorderEvent::Snapshot(4, 11),
+            ]
+        );
+        // The replay snapshots are the corrected final states, never the stale
+        // pre-rollback ones (which carried i = 4 and 5).
+        assert!(
+            !events[rollback + 1..].iter().any(|event| matches!(
+                event,
+                RecorderEvent::Snapshot(2, 4) | RecorderEvent::Snapshot(3, 5)
+            )),
+            "subscribers must not see stale intermediate snapshots"
+        );
+    }
+
+    #[tokio::test]
+    async fn rollback_matches_ordered_commit_of_the_same_commands() {
+        async fn run(late: bool) -> i64 {
+            let room = Room::new(
+                "r",
+                RoomConfig {
+                    input_delay_ticks: 0,
+                    rollback_window_ticks: 4,
+                    snapshot_interval: 1,
+                    ..Default::default()
+                },
+                Sim(State { i: 0 }),
+            )
+            .unwrap();
+            room.try_submit_at(1, add(1, 1, 2)).unwrap();
+            room.try_submit_at(2, add(2, 1, 3)).unwrap();
+            if late {
+                room.advance().await.unwrap();
+                room.advance().await.unwrap();
+                // Delivered after tick two already simulated.
+                room.try_submit_at(2, add(3, 1, 4)).unwrap();
+            } else {
+                room.try_submit_at(2, add(3, 1, 4)).unwrap();
+                room.advance().await.unwrap();
+                room.advance().await.unwrap();
+            }
+            room.advance().await.unwrap();
+            assert_eq!(room.stats().duplicates, 0);
+            room.snapshots.borrow().as_ref().unwrap().i
+        }
+
+        let ordered = run(false).await;
+        let rolled_back = run(true).await;
+        assert_eq!(rolled_back, ordered);
+        // tick1 = 2 + 1 = 3, tick2 = 3 + 3 + 4 + 1 = 11, tick3 = 12.
+        assert_eq!(rolled_back, 12);
+    }
+
+    #[tokio::test]
+    async fn duplicate_late_sequence_is_applied_once() {
+        let room = Room::new(
+            "r",
+            RoomConfig {
+                input_delay_ticks: 0,
+                rollback_window_ticks: 4,
+                snapshot_interval: 1,
+                ..Default::default()
+            },
+            Sim(State { i: 0 }),
+        )
+        .unwrap();
+        room.advance().await.unwrap();
+        room.advance().await.unwrap();
+        assert_eq!(room.snapshots.borrow().as_ref().unwrap().i, 2);
+
+        // Same player and sequence delivered twice in one drain: only the first
+        // is staged for replay.
+        room.try_submit_at(1, add(7, 9, 5)).unwrap();
+        room.try_submit_at(1, add(7, 9, 5)).unwrap();
+        room.advance().await.unwrap();
+        assert_eq!(room.stats().rollbacks_completed, 1);
+        assert_eq!(room.stats().duplicates, 1);
+        // tick1 = 1 + 5 = 6, tick2 = 7, tick3 = 8: the input applied exactly once.
+        assert_eq!(room.snapshots.borrow().as_ref().unwrap().i, 8);
+
+        // A redundant copy arriving on a later advance is also ignored.
+        room.try_submit_at(1, add(7, 9, 5)).unwrap();
+        room.advance().await.unwrap();
+        assert_eq!(room.stats().rollbacks_completed, 1);
+        assert_eq!(room.stats().duplicates, 2);
+        assert_eq!(room.snapshots.borrow().as_ref().unwrap().i, 9);
+    }
+
+    struct FlakySim {
+        state: State,
+        remaining_failures: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl AuthoritativeSimulation for FlakySim {
+        type Command = Add;
+        type Snapshot = State;
+        async fn apply(&mut self, c: Command<Add>) -> Result<()> {
+            self.state.i += c.value.0;
+            Ok(())
+        }
+        async fn step(&mut self, _: Tick) -> Result<()> {
+            self.state.i += 1;
+            Ok(())
+        }
+        async fn snapshot(&self, _: Tick) -> Result<State> {
+            Ok(self.state.clone())
+        }
+        fn encode_snapshot(&self, snapshot: &State) -> Result<Vec<u8>> {
+            Ok(snapshot.i.to_le_bytes().to_vec())
+        }
+        async fn restore(&mut self, _: Tick, snapshot: State) -> Result<()> {
+            if self
+                .remaining_failures
+                .fetch_update(
+                    std::sync::atomic::Ordering::Relaxed,
+                    std::sync::atomic::Ordering::Relaxed,
+                    |remaining| remaining.checked_sub(1),
+                )
+                .is_ok()
+            {
+                // Leave a distinctly corrupted value behind so a room that kept
+                // going would be visibly wrong.
+                self.state.i = -999;
+                return Err(Error::Unavailable);
+            }
+            self.state = snapshot;
+            Ok(())
+        }
+    }
+
+    fn flaky_room(failures: usize) -> Room<FlakySim> {
+        Room::new(
+            "r",
+            RoomConfig {
+                input_delay_ticks: 0,
+                rollback_window_ticks: 4,
+                snapshot_interval: 1,
+                ..Default::default()
+            },
+            FlakySim {
+                state: State { i: 0 },
+                remaining_failures: Arc::new(std::sync::atomic::AtomicUsize::new(failures)),
+            },
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn rollback_failure_preserves_state_and_counts_without_corrupting_later_ticks() {
+        // The checkpoint restore fails once; the room can still restore the
+        // pre-rollback snapshot and must continue from that intact state.
+        let room = flaky_room(1);
+        room.advance().await.unwrap();
+        room.advance().await.unwrap();
+        let before = room.snapshots.borrow().as_ref().unwrap().i;
+        assert_eq!(before, 2);
+
+        room.try_submit_at(1, add(1, 1, 5)).unwrap();
+        assert!(room.advance().await.is_err());
+        assert_eq!(room.stats().rollback_failures, 1);
+        assert_eq!(room.stats().rollbacks_completed, 0);
+        assert_eq!(room.stats().current_tick, 2);
+        // Subscribers keep the last confirmed snapshot of the intact state.
+        assert_eq!(room.snapshots.borrow().as_ref().unwrap().i, before);
+
+        // The next tick continues from the preserved state, not from -999.
+        room.advance().await.unwrap();
+        assert_eq!(room.stats().current_tick, 3);
+        assert_eq!(room.snapshots.borrow().as_ref().unwrap().i, before + 1);
+        assert_eq!(room.stats().rollback_failures, 1);
+    }
+
+    #[tokio::test]
+    async fn unrecoverable_rollback_failure_stops_further_ticks() {
+        let room = flaky_room(usize::MAX);
+        room.advance().await.unwrap();
+        room.advance().await.unwrap();
+        assert_eq!(room.snapshots.borrow().as_ref().unwrap().i, 2);
+
+        room.try_submit_at(1, add(1, 1, 5)).unwrap();
+        assert!(room.advance().await.is_err());
+        assert_eq!(room.stats().rollback_failures, 1);
+
+        // Without a trustworthy restore the room refuses every later tick.
+        assert!(room.advance().await.is_err());
+        assert_eq!(room.stats().current_tick, 2);
+        assert_eq!(room.stats().rollback_failures, 1);
     }
     #[tokio::test]
     async fn finalization_rejects_old_input() {

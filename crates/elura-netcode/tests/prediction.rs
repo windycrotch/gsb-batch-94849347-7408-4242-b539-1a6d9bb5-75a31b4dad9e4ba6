@@ -111,3 +111,69 @@ fn reconciliation_does_not_clone_inputs_or_the_entire_history() {
     assert_eq!(report.corrected_state.value, 7);
     assert_eq!(clones.load(Ordering::Relaxed), 3);
 }
+
+fn frames(prediction: &PredictionBuffer<i32, i32>) -> Vec<(u64, i32, i32)> {
+    prediction
+        .frames()
+        .map(|frame| (frame.tick, frame.input, frame.predicted_state))
+        .collect()
+}
+
+#[test]
+fn authoritative_tick_advance_confirms_prefix_and_returns_corrected_state() {
+    let mut prediction = PredictionBuffer::new(PredictionConfig::default()).unwrap();
+    prediction.record(1, 1_i32, 1_i32).unwrap();
+    prediction.record(2, 2, 3).unwrap();
+    prediction.record(3, 3, 6).unwrap();
+
+    let report = prediction
+        .reconcile(2, 5_i32, |state, _, input| *state += input)
+        .unwrap();
+
+    assert_eq!(report.authoritative_tick, 2);
+    assert_eq!(report.replayed_inputs, 1);
+    assert_eq!(report.corrected_state, 8);
+    assert_eq!(report.current_tick, 3);
+    assert_eq!(prediction.confirmed_tick(), 2);
+    assert_eq!(frames(&prediction), vec![(3, 3, 8)]);
+}
+
+#[test]
+fn authoritative_tick_regression_is_rejected_without_touching_the_buffer() {
+    let mut prediction = PredictionBuffer::new(PredictionConfig::default()).unwrap();
+    prediction.record(1, 1_i32, 1_i32).unwrap();
+    prediction.record(2, 2, 3).unwrap();
+    prediction.record(3, 3, 6).unwrap();
+    prediction
+        .reconcile(2, 5_i32, |state, _, input| *state += input)
+        .unwrap();
+    let before = frames(&prediction);
+
+    // The server now reports an older Tick than the client already confirmed.
+    let result = prediction.reconcile(1, 4_i32, |state, _, input| *state += input);
+
+    assert!(matches!(result, Err(NetcodeError::InvalidInput(_))));
+    // Neither confirmed Tick nor any retained frame changed.
+    assert_eq!(prediction.confirmed_tick(), 2);
+    assert_eq!(frames(&prediction), before);
+    assert_eq!(prediction.pending_len(), 1);
+}
+
+#[test]
+fn replay_over_limit_is_rejected_without_dropping_frames() {
+    let mut config = PredictionConfig::default();
+    config.max_replay_steps = 2;
+    let mut prediction = PredictionBuffer::new(config).unwrap();
+    for tick in 1..=3 {
+        prediction.record(tick, 1_i32, tick as i32).unwrap();
+    }
+    let before = frames(&prediction);
+
+    let result = prediction.reconcile(0, 0_i32, |state, _, input| *state += input);
+
+    assert_eq!(result, Err(NetcodeError::ReplayLimitExceeded));
+    // Every frame is preserved; confirmed Tick is untouched.
+    assert_eq!(frames(&prediction), before);
+    assert_eq!(prediction.pending_len(), 3);
+    assert_eq!(prediction.confirmed_tick(), 0);
+}
