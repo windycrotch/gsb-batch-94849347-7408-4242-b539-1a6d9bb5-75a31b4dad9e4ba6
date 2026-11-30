@@ -109,6 +109,18 @@ const (
 	pcmEnableOutput = 0x00000002
 )
 
+// Bounds for SNDCTL_DSP_SETFRAGMENT (see SetBufferSize).
+const (
+	// minFragments is the minimum number of fragments the driver accepts.
+	minFragments = 2
+	// maxFragments is the maximum fragment selector; 0x7fff means unlimited.
+	maxFragments = 0x7fff
+	// minFragSizeShift/maxFragSizeShift bound the fragment size selector N,
+	// where the actual fragment size is 1<<N bytes (16 bytes .. 64 KiB).
+	minFragSizeShift = 4
+	maxFragSizeShift = 16
+)
+
 type audioBufInfo struct {
 	// Number of available fragments (partially used ones not counted)
 	fragments int32

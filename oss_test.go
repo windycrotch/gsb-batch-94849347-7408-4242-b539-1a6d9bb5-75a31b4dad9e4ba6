@@ -22,7 +22,7 @@ func TestAudio(t *testing.T) {
 		t.Skipf("audio device does not support PCM setup: %v", err)
 	}
 
-	err = dev.SetBufferSize(2048, 2)
+	err = dev.SetBufferSize(2048, 16)
 	if err != nil {
 		t.Error(err)
 	}
