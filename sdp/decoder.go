@@ -21,13 +21,16 @@ func ParseString(s string) (*Session, error) {
 
 // A Decoder reads a session description from a stream.
 type Decoder struct {
-	r lineReader
-	p []string
+	r       lineReader
+	p       []string
+	pending string // line read ahead but belonging to the next session
 }
 
 // NewDecoder returns new decoder that reads from r.
 func NewDecoder(r io.Reader) *Decoder {
-	return &Decoder{r: &reader{b: bufio.NewReaderSize(r, maxLineSize)}}
+	// Leave room for the trailing CRLF so a line of exactly maxLineSize
+	// content bytes is not mistaken for an overlong line.
+	return &Decoder{r: &reader{b: bufio.NewReaderSize(r, maxLineSize+2)}}
 }
 
 // NewDecoderString returns new decoder that reads from s.
@@ -35,28 +38,45 @@ func NewDecoderString(s string) *Decoder {
 	return &Decoder{r: &stringReader{s: s}}
 }
 
-// Decode encodes the session description.
+// Decode decodes the session description.
 func (d *Decoder) Decode() (*Session, error) {
 	line := 0
+	count := 0
 	sess := new(Session)
 	var media *Media
+	var seen fieldsSeen
 
 	for {
 		line++
-		s, err := d.r.ReadLine()
+		s, err := d.readLine()
 		if err != nil {
-			if err == io.EOF && sess.Origin != nil {
+			if err == io.EOF {
 				break
 			}
-			return nil, err
+			return nil, &errDecode{err, line, ""}
 		}
-		if len(s) == 0 && sess.Origin != nil {
+		if len(s) == 0 {
+			// A leading empty line (e.g. after a previous Decode call) is
+			// skipped; one that follows content ends the session.
+			if count == 0 {
+				continue
+			}
 			break
+		}
+		if len(s) > maxLineSize {
+			return nil, &errDecode{errLineTooLong, line, ""}
 		}
 		if len(s) < 2 || s[1] != '=' {
 			return nil, &errDecode{errFormat, line, s}
 		}
 		f, v := s[0], s[2:]
+		// Back-to-back sessions without a blank separator: a second "v=" line
+		// begins the next description. Keep the line so a subsequent Decode
+		// call on the same decoder can read it.
+		if f == 'v' && count > 0 {
+			d.pending = s
+			break
+		}
 		if f == 'm' {
 			media = new(Media)
 			err = d.media(media, f, v)
@@ -65,14 +85,66 @@ func (d *Decoder) Decode() (*Session, error) {
 			}
 		} else if media == nil {
 			err = d.session(sess, f, v)
+			if err == nil {
+				seen.set(f)
+			}
 		} else {
 			err = d.media(media, f, v)
 		}
 		if err != nil {
 			return nil, &errDecode{err, line, s}
 		}
+		count++
+	}
+
+	if count == 0 {
+		return nil, &errDecode{errEmptySession, 0, ""}
+	}
+	if err := seen.validate(); err != nil {
+		return nil, err
 	}
 	return sess, nil
+}
+
+// readLine returns the next line, preferring one read ahead by a prior Decode.
+func (d *Decoder) readLine() (string, error) {
+	if d.pending != "" {
+		s := d.pending
+		d.pending = ""
+		return s, nil
+	}
+	return d.r.ReadLine()
+}
+
+// fieldsSeen records which of the required session fields were present.
+type fieldsSeen struct {
+	origin, name, timing bool
+}
+
+func (s *fieldsSeen) set(f byte) {
+	switch f {
+	case 'o':
+		s.origin = true
+	case 's':
+		s.name = true
+	case 't':
+		s.timing = true
+	}
+}
+
+func (s *fieldsSeen) validate() error {
+	var missing string
+	switch {
+	case !s.origin:
+		missing = "o="
+	case !s.name:
+		missing = "s="
+	case !s.timing:
+		missing = "t="
+	default:
+		return nil
+	}
+	return &errDecode{errMissingField, 0, missing}
 }
 
 func (d *Decoder) session(s *Session, f byte, v string) error {
@@ -172,7 +244,7 @@ func (d *Decoder) media(m *Media, f byte, v string) error {
 func (d *Decoder) format(m *Media, a *Attr) error {
 	p, ok := d.fields(a.Value, 2)
 	if !ok {
-		return nil
+		return errFormat
 	}
 	var (
 		pt     = p[0]
@@ -182,16 +254,16 @@ func (d *Decoder) format(m *Media, a *Attr) error {
 	if pt == "*" {
 		format = m.Format
 	} else {
-		pt, err := strconv.Atoi(pt)
-		if err != nil {
-			return err
+		n, err := strconv.Atoi(pt)
+		if err != nil || n < 0 || n > 127 {
+			return errFormat
 		}
-		f := m.FormatByPayload(uint8(pt))
+		f := m.FormatByPayload(uint8(n))
 		if f == nil {
 			f = &Format{
-				Payload:   uint8(pt),
-				ClockRate: wellKnownClockRate(pt),
-				Name:      wellKnownName(pt),
+				Payload:   uint8(n),
+				ClockRate: wellKnownClockRate(n),
+				Name:      wellKnownName(n),
 				Channels:  1,
 			}
 			m.Format = append(m.Format, f)
@@ -216,18 +288,18 @@ func (d *Decoder) format(m *Media, a *Attr) error {
 
 func (d *Decoder) rtpmap(f *Format, v string) error {
 	p, ok := d.split(v, '/', 3)
-	if len(p) < 2 {
+	if len(p) < 2 || p[0] == "" {
 		return errFormat
 	}
 	f.Name = p[0]
 	var err error
 	if ok {
 		if f.Channels, err = strconv.Atoi(p[2]); err != nil {
-			return err
+			return errFormat
 		}
 	}
 	if f.ClockRate, err = strconv.Atoi(p[1]); err != nil {
-		return err
+		return errFormat
 	}
 	return nil
 }
@@ -261,8 +333,8 @@ func (d *Decoder) proto(m *Media, v string) error {
 	p, _ = d.fields(formats, maxLineSize)
 	for _, it := range p {
 		pt, err := strconv.Atoi(it)
-		if err != nil {
-			return err
+		if err != nil || pt < 0 || pt > 127 {
+			return errFormat
 		}
 		m.Format = append(m.Format,
 			&Format{
@@ -514,9 +586,11 @@ func (r *reader) ReadLine() (string, error) {
 	return string(b), nil
 }
 
-var errLineTooLong = errors.New("sdp: line is too long")
+var errLineTooLong = errors.New("line is too long")
 var errUnexpectedField = errors.New("unexpected field")
 var errFormat = errors.New("format error")
+var errEmptySession = errors.New("sdp: empty session")
+var errMissingField = errors.New("sdp: missing required field")
 
 type errDecode struct {
 	err  error
@@ -525,7 +599,17 @@ type errDecode struct {
 }
 
 func (e *errDecode) Error() string {
+	if e.line <= 0 {
+		return e.err.Error()
+	}
+	if e.text == "" {
+		return fmt.Sprintf("sdp: %s on line %d", e.err.Error(), e.line)
+	}
 	return fmt.Sprintf("sdp: %s on line %d '%s'", e.err.Error(), e.line, e.text)
+}
+
+func (e *errDecode) Unwrap() error {
+	return e.err
 }
 
 // https://www.iana.org/assignments/rtp-parameters/rtp-parameters.xhtml

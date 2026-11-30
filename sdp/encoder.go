@@ -34,12 +34,18 @@ func (e *Encoder) Encode(s *Session) error {
 
 // Flush writes encoded bytes to w.
 func (e *Encoder) Flush() error {
-	if b := e.b; len(b) > 0 {
-		n, err := e.w.Write(b)
-		e.b = b[:copy(b, b[n:])]
-		return err
+	b := e.b
+	if len(b) == 0 {
+		return nil
 	}
-	return nil
+	// Drop the buffer up front so a failed or short write can never leave
+	// stale bytes that would be spliced into the next Encode call.
+	e.Reset()
+	n, err := e.w.Write(b)
+	if err == nil && n < len(b) {
+		err = io.ErrShortWrite
+	}
+	return err
 }
 
 // Reset resets encoder state to be empty.
@@ -179,7 +185,7 @@ func (w writer) media(m *Media) writer {
 
 func (w writer) format(f *Format) writer {
 	p := int64(f.Payload)
-	if f.Name != "" && int(f.Payload) > len(wellKnownNames) {
+	if w.rtpmap(f) {
 		w = w.add('a').str("rtpmap:").int(p).sp().str(f.Name).char('/').int(int64(f.ClockRate))
 		if f.Channels > 1 {
 			w = w.char('/').int(int64(f.Channels))
@@ -192,6 +198,27 @@ func (w writer) format(f *Format) writer {
 		w = w.add('a').str("fmtp:").int(p).sp().str(it)
 	}
 	return w
+}
+
+// rtpmap reports whether the format needs an explicit "rtpmap" attribute.
+// Static payload types keep their well-known name and clock rate implicitly,
+// but any other descriptor (unknown payload type, non-default clock rate or
+// channel count, or a name that differs from the well-known one) would be
+// lost in a round trip unless it is written out.
+func (w writer) rtpmap(f *Format) bool {
+	if f.Name == "" {
+		return false
+	}
+	if int(f.Payload) >= len(wellKnownNames) {
+		return true
+	}
+	if f.Name != wellKnownName(int(f.Payload)) {
+		return true
+	}
+	if f.ClockRate != 0 && f.ClockRate != wellKnownClockRate(int(f.Payload)) {
+		return true
+	}
+	return f.Channels > 1
 }
 
 func (w writer) attr(a *Attr) writer {
