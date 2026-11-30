@@ -54,7 +54,7 @@ func (pa *PulseAudioBackend) start() error {
 	// Before the caches, which then see the sinks it adds, and the listener,
 	// which then doesn't get its own changes.
 	if pa.processing != nil {
-		changed := pa.processing.reconcile(pa.kind, pa.server.DefaultSinkName, interfaceAddrs(pa.processing.cfg.NetworkSink.Interfaces))
+		changed := pa.processing.reconcile(pa.kind, pa.server.DefaultSinkName, pa.server.Cookie, interfaceAddrs(pa.processing.cfg.NetworkSink.Interfaces))
 		pa.notifyProcessing(changed)
 	}
 
@@ -890,8 +890,12 @@ func (pa *PulseAudioBackend) setProcessing(name string, enabled bool) error {
 			defaultSink = o.Name
 		}
 	}
+	var cookie uint32
+	if pa.server != nil {
+		cookie = pa.server.Cookie
+	}
 	addrs := interfaceAddrs(pa.processing.cfg.NetworkSink.Interfaces)
-	changed, err := pa.processing.set(featureName(name), enabled, pa.kind, defaultSink, addrs)
+	changed, err := pa.processing.set(featureName(name), enabled, pa.kind, defaultSink, cookie, addrs)
 	pa.notifyProcessing(changed)
 	return err
 }

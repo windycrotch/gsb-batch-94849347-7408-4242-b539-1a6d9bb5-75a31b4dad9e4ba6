@@ -81,7 +81,9 @@ func (l *Listener) listen(evs <-chan proto.SubscribeEvent) {
 
 // handle routes an event to the cache it affects, or module ones to
 // processing: removals are applied by index without querying the server,
-// everything else reloads that cache.
+// everything else reloads that cache. Sink and server changes also refresh
+// processing, since a sink's underlying output disappearing can take the
+// module with it without a module event of its own.
 func (l *Listener) handle(ev proto.SubscribeEvent) {
 	logger.Debug("[pulseaudio] event: %s #%d", ev.Event, ev.Index)
 	remove := ev.Event.GetType() == proto.EventRemove
@@ -101,16 +103,27 @@ func (l *Listener) handle(ev proto.SubscribeEvent) {
 			if o, ok := l.backend.removeOutput(ev.Index); ok {
 				l.backend.notify(events.Event{Type: events.TypeAudioOutputRemoved, Data: []AudioOutput{o}})
 			}
-			return
+		} else {
+			l.refreshOutputs()
 		}
-		l.refreshOutputs()
+		l.refreshProcessing()
 
 	case proto.EventServer:
 		l.refreshOutputs()
+		l.refreshProcessing()
 
 	case proto.EventModule:
-		l.backend.notifyProcessing(l.backend.processing.refresh())
+		l.refreshProcessing()
 	}
+}
+
+// refreshProcessing recomputes the processing features after a server change,
+// emitting the ones whose state changed.
+func (l *Listener) refreshProcessing() {
+	if l.backend.processing == nil {
+		return
+	}
+	l.backend.notifyProcessing(l.backend.processing.refresh())
 }
 
 func (l *Listener) refreshClients() {

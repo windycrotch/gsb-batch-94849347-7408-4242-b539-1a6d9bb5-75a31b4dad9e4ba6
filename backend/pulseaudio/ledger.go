@@ -17,9 +17,19 @@ import (
 // ledger is what odio loaded on the server, so a module is odio's only when
 // its index, name and args match a record: any other is left alone. It lives
 // in the runtime dir, outliving an odio restart but wiped with the session.
+// Generation is the server cookie the records belong to: a server restart
+// reuses module indexes, so records of another generation are void.
 type ledger struct {
-	path     string
-	features map[featureName]*ledgerEntry
+	path       string
+	Generation *uint32
+	features   map[featureName]*ledgerEntry
+}
+
+// ledgerFile is the on-disk shape: the feature map is exported so JSON can
+// round-trip it, next to the server generation the records belong to.
+type ledgerFile struct {
+	Generation *uint32                      `json:"generation,omitempty"`
+	Features   map[featureName]*ledgerEntry `json:"features"`
 }
 
 // ledgerEntry is a feature's modules and its last wanted state, restored when
@@ -36,6 +46,8 @@ type record struct {
 }
 
 // openLedger reads the ledger at path; missing or unreadable, it starts empty.
+// Ledgers written before the generation field hold a bare feature map, which
+// is still read.
 func openLedger(path string) *ledger {
 	l := &ledger{path: path, features: map[featureName]*ledgerEntry{}}
 	data, err := os.ReadFile(path)
@@ -43,11 +55,16 @@ func openLedger(path string) *ledger {
 		return l
 	}
 	if err == nil {
-		err = json.Unmarshal(data, &l.features)
+		var f ledgerFile
+		if err = json.Unmarshal(data, &f); err == nil && f.Features != nil {
+			l.Generation, l.features = f.Generation, f.Features
+		} else {
+			err = json.Unmarshal(data, &l.features)
+		}
 	}
 	if err != nil {
 		logger.Warn("[pulseaudio] processing: reading %s, starting empty: %v", path, err)
-		l.features = map[featureName]*ledgerEntry{}
+		l = &ledger{path: path, features: map[featureName]*ledgerEntry{}}
 	}
 	return l
 }
@@ -60,7 +77,7 @@ func (l *ledger) save() {
 }
 
 func (l *ledger) write() error {
-	data, err := json.Marshal(l.features)
+	data, err := json.Marshal(ledgerFile{Generation: l.Generation, Features: l.features})
 	if err != nil {
 		return err
 	}
@@ -123,6 +140,25 @@ func (l *ledger) prune(loaded []*proto.GetModuleInfoReply) bool {
 		}
 		e.Modules = kept
 	}
+	return changed
+}
+
+// resetGeneration adopts cookie as the generation of its records. A different
+// cookie means the audio server restarted and every index was reused, so all
+// module records are void: the wanted states are kept and the modules reloaded
+// by the next reconcile. It reports whether any record was dropped.
+func (l *ledger) resetGeneration(cookie uint32) bool {
+	if l.Generation != nil && *l.Generation == cookie {
+		return false
+	}
+	changed := false
+	for _, e := range l.features {
+		if len(e.Modules) > 0 {
+			changed = true
+			e.Modules = nil
+		}
+	}
+	l.Generation = &cookie
 	return changed
 }
 

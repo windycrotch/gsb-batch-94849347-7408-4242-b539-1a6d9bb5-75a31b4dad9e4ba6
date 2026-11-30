@@ -20,13 +20,14 @@ type fakeServer struct {
 	sinks    []string
 	def      string
 	next     uint32
+	cookie   uint32
 	failLoad map[string]error
 	failList error
 	calls    []string
 }
 
 func newFakeServer(def string, mods ...*proto.GetModuleInfoReply) *fakeServer {
-	return &fakeServer{mods: mods, sinks: []string{def}, def: def, next: 100}
+	return &fakeServer{mods: mods, sinks: []string{def}, def: def, next: 100, cookie: 1}
 }
 
 func (f *fakeServer) modules() ([]*proto.GetModuleInfoReply, error) {
@@ -50,10 +51,11 @@ func (f *fakeServer) loadModule(name, args string) (uint32, error) {
 	return f.next, nil
 }
 
-// restart drops every module and sink but the hardware one, and reuses the
-// module indexes.
+// restart drops every module and sink but the hardware one, reuses the
+// module indexes and, like a real server, starts a new instance cookie.
 func (f *fakeServer) restart() {
 	f.mods, f.sinks, f.def, f.next, f.calls = nil, []string{hwSink}, hwSink, 100, nil
+	f.cookie++
 }
 
 func (f *fakeServer) unloadModule(index uint32) error {
@@ -111,13 +113,14 @@ func reopen(p *processing, cfg *config.ProcessingConfig) *processing {
 // just read.
 func reconcile(t *testing.T, p *processing, kind AudioServerKind) []ProcessingFeature {
 	t.Helper()
-	return p.reconcile(kind, p.srv.(*fakeServer).def, hostAddrs(t, "192.168.1.42/24"))
+	return p.reconcile(kind, p.srv.(*fakeServer).def, p.srv.(*fakeServer).cookie, hostAddrs(t, "192.168.1.42/24"))
 }
 
 // set toggles name like reconcile, with the fake's current default sink.
 func set(t *testing.T, p *processing, name featureName, enabled bool, kind AudioServerKind) ([]ProcessingFeature, error) {
 	t.Helper()
-	return p.set(name, enabled, kind, p.srv.(*fakeServer).def, hostAddrs(t, "192.168.1.42/24"))
+	srv := p.srv.(*fakeServer)
+	return p.set(name, enabled, kind, srv.def, srv.cookie, hostAddrs(t, "192.168.1.42/24"))
 }
 
 func assertCalls(t *testing.T, srv *fakeServer, want ...string) {
@@ -353,6 +356,9 @@ func TestReconcile_ReloadsDriftedMono(t *testing.T) {
 	srv.def = "mono"
 	p := newTestProcessing(t, srv, true, false)
 	p.ledger.wanted(featureMono, true)
+	// records of the same server generation, as odio wrote them earlier
+	cookie := srv.cookie
+	p.ledger.Generation = &cookie
 	p.ledger.add(featureMono, record{Index: 30, Name: remapModule, Args: drifted})
 
 	reconcile(t, p, ServerPulse)
@@ -395,7 +401,7 @@ func TestReconcile_FeatureErrorLeavesModulesAlone(t *testing.T) {
 	reconcile(t, p, ServerPulse)
 	srv.calls = nil
 
-	p.reconcile(ServerPulse, srv.def, hostAddrs(t, "169.254.3.4/16"))
+	p.reconcile(ServerPulse, srv.def, srv.cookie, hostAddrs(t, "169.254.3.4/16"))
 
 	assertCalls(t, srv)
 	assertStatus(t, p, featureNetworkSink, ProcessingFeature{State: stateError, Error: errNoLANSubnet.Error()})
@@ -421,6 +427,150 @@ func TestReconcile_ListingFailure(t *testing.T) {
 		t.Errorf("changed = %v, want nothing", changed)
 	}
 	assertCalls(t, srv)
+}
+
+// After a server restart the module indexes are reused: a module someone else
+// loaded with the same name and args as odio's must not be claimed, and
+// disabling it must not unload theirs.
+func TestReconcile_ServerRestartDoesNotClaimForeignModule(t *testing.T) {
+	srv := newFakeServer(hwSink)
+	p := newTestProcessing(t, srv, false, true)
+	reconcile(t, p, ServerPulse)
+	srv.calls = nil
+
+	// the server restarts, and a foreign script reloads the same module at the
+	// same index with the same args
+	srv.restart()
+	srv.mods = append(srv.mods, module(101, tcpModule, tcpArgs))
+
+	reconcile(t, p, ServerPulse)
+
+	// the foreign module is neither unloaded nor counted as odio's: odio loads
+	// its own instance instead
+	assertCalls(t, srv, "load "+tcpModule+" "+tcpArgs, "load "+zeroconfModule+" ")
+	if got := openLedger(p.ledger.path).modules(featureNetworkSink); len(got) != 2 {
+		t.Errorf("network_sink saved modules = %+v, want odio's two new records", got)
+	}
+	if slices.ContainsFunc(srv.mods, func(m *proto.GetModuleInfoReply) bool { return m.ModuleIndex == 101 }) == false {
+		t.Error("the foreign module at index 101 was unloaded")
+	}
+	assertStatus(t, p, featureNetworkSink, active)
+}
+
+// An odio restart alone keeps the same server cookie, so the modules it
+// loaded are still its own.
+func TestReconcile_OdioRestartKeepsGeneration(t *testing.T) {
+	srv := newFakeServer(hwSink)
+	p := newTestProcessing(t, srv, false, true)
+	reconcile(t, p, ServerPulse)
+	srv.calls = nil
+
+	p = reopen(p, p.cfg)
+	reconcile(t, p, ServerPulse)
+
+	assertCalls(t, srv)
+	if got := openLedger(p.ledger.path).Generation; got == nil || *got != srv.cookie {
+		t.Errorf("generation = %v, want %d", got, srv.cookie)
+	}
+}
+
+// With the feature enabled by the user, a load failure must leave the wanted
+// state disabled, on disk and through the API, so a restart does not retry it.
+func TestSet_LoadFailureRollsBackWantedState(t *testing.T) {
+	srv := newFakeServer(hwSink)
+	p := newTestProcessing(t, srv, false, false)
+	reconcile(t, p, ServerPulse)
+	srv.failLoad = map[string]error{tcpModule: errors.New("module initialization failed")}
+
+	changed, err := set(t, p, featureNetworkSink, true, ServerPulse)
+	if err == nil {
+		t.Fatal("set succeeded, want the load error")
+	}
+	if want := []ProcessingFeature{{Name: featureNetworkSink, State: stateError, Error: "module initialization failed"}}; !reflect.DeepEqual(changed, want) {
+		t.Errorf("changed = %v, want %v", changed, want)
+	}
+	assertStatus(t, p, featureNetworkSink, ProcessingFeature{State: stateError, Error: "module initialization failed"})
+	if openLedger(p.ledger.path).features[featureNetworkSink].Loaded {
+		t.Error("network_sink still wanted after a failed enable")
+	}
+	srv.calls = nil
+
+	// a restart keeps it off instead of retrying the failed load
+	srv.failLoad = nil
+	p = reopen(p, p.cfg)
+	reconcile(t, p, ServerPulse)
+	assertCalls(t, srv)
+	assertStatus(t, p, featureNetworkSink, disabled)
+}
+
+// When part of a feature loads before the failure, the failed enable unloads
+// that part again and leaves nothing of its own on the server.
+func TestSet_LoadFailureUndoesPartialLoad(t *testing.T) {
+	srv := newFakeServer(hwSink)
+	srv.failLoad = map[string]error{tcpModule: errors.New("port in use")}
+	p := newTestProcessing(t, srv, false, false)
+	reconcile(t, p, ServerPulse)
+	srv.calls = nil
+
+	if _, err := set(t, p, featureNetworkSink, true, ServerPulse); err == nil {
+		t.Fatal("set succeeded, want the load error")
+	}
+	if len(srv.mods) != 0 {
+		t.Errorf("modules left after the failed enable = %+v, want none", srv.mods)
+	}
+	assertOwned(t, p, featureNetworkSink)
+	if openLedger(p.ledger.path).features[featureNetworkSink].Loaded {
+		t.Error("network_sink still wanted after a failed enable")
+	}
+}
+
+// A config-level error keeps the previous intention: the modules already
+// loaded for the feature stay managed and can be turned off normally.
+func TestSet_ConfigErrorKeepsWantedState(t *testing.T) {
+	srv := newFakeServer(hwSink)
+	p := newTestProcessing(t, srv, false, false)
+	reconcile(t, p, ServerPulse)
+	if _, err := set(t, p, featureNetworkSink, true, ServerPulse); err != nil {
+		t.Fatalf("set error: %v", err)
+	}
+
+	if _, err := set(t, p, featureNetworkSink, true, ServerPipeWire); err == nil {
+		t.Fatal("set succeeded, want the ACL error")
+	}
+	if !openLedger(p.ledger.path).features[featureNetworkSink].Loaded {
+		t.Error("network_sink wanted rolled back by a config error")
+	}
+}
+
+// A disable that fails (the server stopped answering) must not be remembered
+// as disabled.
+func TestSet_DisableFailureKeepsWantedState(t *testing.T) {
+	srv := newFakeServer(hwSink)
+	p := newTestProcessing(t, srv, false, true)
+	reconcile(t, p, ServerPulse)
+	srv.failList = errors.New("connection closed")
+
+	if _, err := set(t, p, featureNetworkSink, false, ServerPulse); err == nil {
+		t.Fatal("set succeeded, want the listing error")
+	}
+	if !openLedger(p.ledger.path).features[featureNetworkSink].Loaded {
+		t.Error("network_sink marked disabled after a failed disable")
+	}
+}
+
+func TestRefresh_MasterLossIsSaved(t *testing.T) {
+	srv := newFakeServer(hwSink)
+	p := newTestProcessing(t, srv, true, false)
+	reconcile(t, p, ServerPulse)
+	// the remap sink unloads itself along with its master
+	srv.mods = nil
+
+	if changed := p.refresh(); !reflect.DeepEqual(changed, []ProcessingFeature{{Name: featureMono, State: stateDisabled}}) {
+		t.Errorf("changed = %v, want mono disabled", changed)
+	}
+	if openLedger(p.ledger.path).features[featureMono].Loaded {
+		t.Error("mono still wanted in the saved ledger after the master vanished")
+	}
 }
 
 func TestRefresh_ExternalUnloadTurnsOff(t *testing.T) {

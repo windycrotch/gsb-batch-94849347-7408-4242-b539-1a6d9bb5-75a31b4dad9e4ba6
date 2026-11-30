@@ -109,3 +109,77 @@ func TestLedger_Remove(t *testing.T) {
 		t.Errorf("modules = %+v, want %+v", got, want)
 	}
 }
+
+// Ledgers written before generations existed hold a bare feature map and must
+// still be read, with no generation so the first reconcile adopts the server.
+func TestLedger_LegacyBareFeatureMap(t *testing.T) {
+	path := ledgerPath(t)
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	legacy := `{"mono":{"loaded":true,"modules":[{"index":30,"name":"` + remapModule + `","args":""}]}}`
+	if err := os.WriteFile(path, []byte(legacy), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	l := openLedger(path)
+
+	if l.Generation != nil {
+		t.Errorf("generation = %d, want none for a legacy ledger", *l.Generation)
+	}
+	got := l.features[featureMono]
+	want := &ledgerEntry{Loaded: true, Modules: []record{{Index: 30, Name: remapModule}}}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("mono entry = %+v, want %+v", got, want)
+	}
+}
+
+func TestLedger_GenerationRoundTrip(t *testing.T) {
+	path := ledgerPath(t)
+	l := openLedger(path)
+	cookie := uint32(0xdeadbeef)
+	l.resetGeneration(cookie)
+	l.add(featureMono, record{Index: 30, Name: remapModule, Args: monoArgs})
+
+	reopened := openLedger(path)
+
+	if reopened.Generation == nil || *reopened.Generation != cookie {
+		t.Errorf("generation = %v, want %d", reopened.Generation, cookie)
+	}
+	if got := reopened.modules(featureMono); !reflect.DeepEqual(got, []record{{Index: 30, Name: remapModule, Args: monoArgs}}) {
+		t.Errorf("modules = %+v", got)
+	}
+}
+
+func TestLedger_ResetGeneration(t *testing.T) {
+	l := openLedger(ledgerPath(t))
+	l.resetGeneration(1)
+	l.add(featureMono, record{Index: 30, Name: remapModule, Args: monoArgs})
+	l.add(featureNetworkSink, record{Index: 21, Name: tcpModule, Args: tcpArgs})
+
+	// the same server instance changes nothing
+	if l.resetGeneration(1) {
+		t.Error("resetGeneration with the same cookie reported a change")
+	}
+	if got := l.modules(featureMono); len(got) != 1 {
+		t.Errorf("mono modules = %+v, want kept", got)
+	}
+
+	// a new instance voids every index but keeps the wanted states
+	if !l.resetGeneration(2) {
+		t.Error("resetGeneration with a new cookie reported no change")
+	}
+	for name, e := range l.features {
+		if len(e.Modules) != 0 {
+			t.Errorf("%s modules = %+v, want void after a server restart", name, e.Modules)
+		}
+	}
+	if l.Generation == nil || *l.Generation != 2 {
+		t.Errorf("generation = %v, want 2", l.Generation)
+	}
+
+	// adopting a generation with no records yet reports no change
+	if openLedger(ledgerPath(t)).resetGeneration(9) {
+		t.Error("resetGeneration on an empty ledger reported a change")
+	}
+}
