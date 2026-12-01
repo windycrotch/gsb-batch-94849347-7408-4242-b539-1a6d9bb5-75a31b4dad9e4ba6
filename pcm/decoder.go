@@ -338,6 +338,18 @@ const maxProbeWindow = 1 << 24 // 16 MiB
 // same cut, and is a package value so a failed seek allocates no error.
 var errSeekFrameCut = fmt.Errorf("%w: %w", flac.ErrTruncatedStream, io.ErrUnexpectedEOF)
 
+// wrapTruncated maps a frame decode that ran out of bytes mid-frame (io.ErrUnexpectedEOF)
+// to the truncation sentinel, keeping io.ErrUnexpectedEOF in the chain; any other error
+// passes through unchanged. decodeNextFrame (Read/WriteTo) and land (the SeekToSample
+// landing decode) share it, so a cut frame is reported identically on every path. A clean
+// io.EOF at a frame boundary is not a cut and must be handled by the caller before this.
+func wrapTruncated(err error) error {
+	if errors.Is(err, io.ErrUnexpectedEOF) {
+		return fmt.Errorf("%w: %w", flac.ErrTruncatedStream, err)
+	}
+	return err
+}
+
 // SeekToSample positions the decoder so the next Read/WriteTo yields audio starting at
 // sampleIndex. It requires the source to be an io.Seeker. It returns the sample index
 // positioned at (== sampleIndex on success). Seeking to or past a known TotalSamples,
@@ -348,7 +360,9 @@ var errSeekFrameCut = fmt.Errorf("%w: %w", flac.ErrTruncatedStream, io.ErrUnexpe
 // When the source ends inside a frame, after its first two bytes, a seek below any known
 // TotalSamples whose target lies in that frame (or, for an unknown-length stream,
 // anywhere past the last complete frame) returns an error wrapping
-// flac.ErrTruncatedStream and io.ErrUnexpectedEOF. A target in an earlier, complete
+// flac.ErrTruncatedStream and io.ErrUnexpectedEOF. The same error is reported if the
+// frame the probe validated is cut short when the landing decode re-reads it (the source
+// shrank or was truncated behind the decoder in between). A target in an earlier, complete
 // frame still lands, and reading on reports the truncation when it reaches the cut
 // frame.
 //
@@ -569,7 +583,12 @@ func (d *Decoder) land(landStart, target, fs int64) (int64, error) {
 	d.done = false
 	d.err = nil
 	if err := frame.Decode(d.br, d.info, &d.frame); err != nil {
-		return 0, err
+		// The probe validated this frame before land re-read it, so a mid-frame cut here
+		// means the source shrank since the probe (a file replaced or truncated behind
+		// the decoder). Report it like every other cut frame: wrapping
+		// flac.ErrTruncatedStream keeps this path consistent with decodeNextFrame and
+		// the probe's errSeekFrameCut (AGENTS.md rule 6).
+		return 0, wrapTruncated(err)
 	}
 	if err := checkFrameStreamInfo("Decoder.SeekToSample", &d.frame, d.info); err != nil {
 		return 0, err
@@ -629,10 +648,7 @@ func (d *Decoder) decodeNextFrame() error {
 		if errors.Is(err, io.EOF) {
 			return d.finish() // clean end at a frame boundary
 		}
-		if errors.Is(err, io.ErrUnexpectedEOF) {
-			// Mid-frame cut: surface ErrTruncatedStream, keep io.ErrUnexpectedEOF in chain.
-			err = fmt.Errorf("%w: %w", flac.ErrTruncatedStream, err)
-		}
+		err = wrapTruncated(err)
 		d.err = err
 		return err
 	}
