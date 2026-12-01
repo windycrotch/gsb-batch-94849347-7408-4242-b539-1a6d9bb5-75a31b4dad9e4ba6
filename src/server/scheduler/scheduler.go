@@ -8,6 +8,8 @@ package scheduler
 
 import (
 	"fmt"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/yyyar/gobetween/core"
@@ -54,6 +56,13 @@ type ElectRequest struct {
 }
 
 /**
+ * Request for a race-safe snapshot of the current backends
+ */
+type snapshotRequest struct {
+	response chan []core.Backend
+}
+
+/**
  * Scheduler
  */
 type Scheduler struct {
@@ -85,6 +94,19 @@ type Scheduler struct {
 
 	/* Elect backend channel */
 	elect chan ElectRequest
+
+	/* Snapshot request channel for race-safe backend reads */
+	snapshot chan snapshotRequest
+
+	/*
+	 * stopped is set to 1 when the scheduler has been asked to stop.
+	 * done is closed when the scheduler goroutine has fully exited, so
+	 * callers can wait for all in-flight accounting operations to drain.
+	 */
+	stopped uint32
+	done    chan struct{}
+
+	stopOnce sync.Once
 }
 
 /**
@@ -98,7 +120,9 @@ func (this *Scheduler) Start() {
 
 	this.ops = make(chan Op)
 	this.elect = make(chan ElectRequest)
+	this.snapshot = make(chan snapshotRequest)
 	this.stop = make(chan bool)
+	this.done = make(chan struct{})
 	this.backends = make(map[core.Target]*core.Backend)
 
 	this.Discovery.Start()
@@ -148,15 +172,21 @@ func (this *Scheduler) Start() {
 			case electReq := <-this.elect:
 				this.HandleBackendElect(electReq)
 
+			// race-safe backend snapshot request
+			case req := <-this.snapshot:
+				req.response <- this.Backends()
+
 			/* ----- stop ----- */
 
 			// handle scheduler stop
 			case <-this.stop:
 				log.Info("Stopping scheduler ", this.StatsHandler.Name)
+				atomic.StoreUint32(&this.stopped, 1)
 				backendsPushTicker.Stop()
 				this.Discovery.Stop()
 				this.Healthcheck.Stop()
 				metrics.RemoveServer(fmt.Sprintf("%s", this.StatsHandler.Name), this.backends)
+				close(this.done)
 				return
 			}
 		}
@@ -325,6 +355,17 @@ func (this *Scheduler) HandleOp(op Op) {
 		backend.Stats.ActiveConnections++
 		backend.Stats.TotalConnections++
 	case DecrementConnection:
+		/*
+		 * Never let the counter go negative: every session releases its
+		 * backend connection at most once, but a backend that left the
+		 * discovery pool while still holding connections may be re-created
+		 * with a zeroed counter, so clamp defensively instead of underflowing
+		 * a uint and poisoning leastconn election and the stats panel.
+		 */
+		if backend.Stats.ActiveConnections == 0 {
+			log.Warn("Ignoring decrement of already zero active connections for ", op.target)
+			break
+		}
 		backend.Stats.ActiveConnections--
 	default:
 		log.Warn("Don't know how to handle op ", op.op)
@@ -334,23 +375,95 @@ func (this *Scheduler) HandleOp(op Op) {
 }
 
 /**
- * Stop scheduler
+ * Stop scheduler. It is safe to call multiple times. After Stop returns no
+ * further accounting operations are accepted: late calls from dying sessions
+ * are dropped instead of blocking forever on a channel nobody reads.
  */
 func (this *Scheduler) Stop() {
-	this.stop <- true
+	this.stopOnce.Do(func() {
+		this.stop <- true
+	})
+}
+
+/**
+ * Done returns a channel closed when the scheduler goroutine has fully
+ * exited and all previously accepted operations have been processed.
+ */
+func (this *Scheduler) Done() <-chan struct{} {
+	return this.done
+}
+
+/**
+ * IsStopped reports whether the scheduler has been asked to stop.
+ */
+func (this *Scheduler) IsStopped() bool {
+	return atomic.LoadUint32(&this.stopped) == 1
+}
+
+/*
+ * sendOp delivers an accounting op to the scheduler loop unless the scheduler
+ * has already been stopped, in which case the op is dropped so callers (e.g.
+ * sessions finalized during server shutdown) never block on a dead loop.
+ */
+func (this *Scheduler) sendOp(op Op) {
+	if atomic.LoadUint32(&this.stopped) == 1 {
+		return
+	}
+	select {
+	case this.ops <- op:
+	case <-this.done:
+	}
+}
+
+/**
+ * BackendsSnapshot returns a copy of the current backends read safely from
+ * the scheduler goroutine itself, so callers never touch the internal map
+ * concurrently. Returns nil once the scheduler is stopped.
+ */
+func (this *Scheduler) BackendsSnapshot() []core.Backend {
+	if atomic.LoadUint32(&this.stopped) == 1 {
+		return nil
+	}
+
+	req := snapshotRequest{response: make(chan []core.Backend, 1)}
+
+	select {
+	case this.snapshot <- req:
+	case <-this.done:
+		return nil
+	}
+
+	select {
+	case backends := <-req.response:
+		return backends
+	case <-this.done:
+		return nil
+	}
 }
 
 /**
  * Take elect backend for proxying
  */
 func (this *Scheduler) TakeBackend(context core.Context) (*core.Backend, error) {
+	if atomic.LoadUint32(&this.stopped) == 1 {
+		return nil, fmt.Errorf("Scheduler is stopped")
+	}
+
 	r := ElectRequest{context, make(chan core.Backend), make(chan error)}
-	this.elect <- r
+
+	select {
+	case this.elect <- r:
+	case <-this.done:
+		return nil, fmt.Errorf("Scheduler is stopped")
+	}
+
 	select {
 	case err := <-r.Err:
 		return nil, err
 	case backend := <-r.Response:
 		return &backend, nil
+	case <-this.done:
+		return nil, fmt.Errorf("Scheduler is stopped")
 	}
 }
 
@@ -358,33 +471,33 @@ func (this *Scheduler) TakeBackend(context core.Context) (*core.Backend, error) 
  * Increment connection refused count for backend
  */
 func (this *Scheduler) IncrementRefused(backend core.Backend) {
-	this.ops <- Op{backend.Target, IncrementRefused, nil}
+	this.sendOp(Op{backend.Target, IncrementRefused, nil})
 }
 
 /**
  * Increment backend connection counter
  */
 func (this *Scheduler) IncrementConnection(backend core.Backend) {
-	this.ops <- Op{backend.Target, IncrementConnection, nil}
+	this.sendOp(Op{backend.Target, IncrementConnection, nil})
 }
 
 /**
  * Decrement backends connection counter
  */
 func (this *Scheduler) DecrementConnection(backend core.Backend) {
-	this.ops <- Op{backend.Target, DecrementConnection, nil}
+	this.sendOp(Op{backend.Target, DecrementConnection, nil})
 }
 
 /**
  * Increment Rx stats for backend
  */
 func (this *Scheduler) IncrementRx(backend core.Backend, c uint) {
-	this.ops <- Op{backend.Target, IncrementRx, c}
+	this.sendOp(Op{backend.Target, IncrementRx, c})
 }
 
 /**
  * Increment Tx stats for backends
  */
 func (this *Scheduler) IncrementTx(backend core.Backend, c uint) {
-	this.ops <- Op{backend.Target, IncrementTx, c}
+	this.sendOp(Op{backend.Target, IncrementTx, c})
 }

@@ -7,6 +7,7 @@ package discovery
  */
 
 import (
+	"sync"
 	"time"
 
 	"github.com/yyyar/gobetween/config"
@@ -83,9 +84,13 @@ type Discovery struct {
 	out chan ([]core.Backend)
 
 	/**
-	 * Channel for stopping discovery
+	 * Closed when Stop is requested. Closing (rather than sending) means Stop
+	 * never blocks even if the discovery goroutine has already exited, e.g.
+	 * static discovery with interval == 0.
 	 */
-	stop chan bool
+	stop chan struct{}
+
+	stopOnce sync.Once
 }
 
 /**
@@ -96,7 +101,7 @@ func (this *Discovery) Start() {
 	log := logging.For("discovery")
 
 	this.out = make(chan []core.Backend)
-	this.stop = make(chan bool)
+	this.stop = make(chan struct{})
 
 	// Prepare interval
 	interval, err := time.ParseDuration(this.cfg.Interval)
@@ -191,10 +196,14 @@ func (this *Discovery) wait(interval time.Duration) bool {
 }
 
 /**
- * Stop discovery
+ * Stop discovery. Safe to call multiple times and never blocks: if the
+ * discovery loop has already returned (e.g. static discovery), closing the
+ * channel still succeeds and wakes any select waiting on it.
  */
 func (this *Discovery) Stop() {
-	this.stop <- true
+	this.stopOnce.Do(func() {
+		close(this.stop)
+	})
 }
 
 /**

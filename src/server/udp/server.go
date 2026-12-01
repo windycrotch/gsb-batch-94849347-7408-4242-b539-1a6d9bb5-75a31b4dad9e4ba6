@@ -30,6 +30,14 @@ import (
 const UDP_PACKET_SIZE = 65507
 const CLEANUP_EVERY = time.Second * 2
 
+/*
+ * How many finalization notifications the server can buffer before the
+ * watcher catches up. The periodic cleanup goroutine is always a backstop, so
+ * a dropped/backlogged notification never leaks a session, only delays its
+ * panel refresh.
+ */
+const SESSION_CLOSE_QUEUE = 1024
+
 var log = logging.For("udp/server")
 
 /**
@@ -54,6 +62,12 @@ type Server struct {
 	/* Stop channel */
 	stop chan bool
 
+	/* Ensures Stop is performed exactly once */
+	stopOnce sync.Once
+
+	/* Closed when the full shutdown sequence has finished */
+	done chan struct{}
+
 	/* ----- modules ----- */
 
 	/* Access module checks if client is allowed to connect */
@@ -62,6 +76,17 @@ type Server struct {
 	/* ----- sessions ----- */
 	sessions map[string]*session.Session
 	mu       sync.Mutex
+
+	/*
+	 * Sessions that have just finalized push themselves here so the server
+	 * can remove them and refresh the stats panel immediately, instead of
+	 * waiting for the periodic cleanup tick.
+	 */
+	sessionClosed chan *session.Session
+
+	/* Stops (and marks exit of) the session close watcher */
+	watcherStop chan struct{}
+	watcherDone chan struct{}
 }
 
 /**
@@ -127,11 +152,15 @@ func New(name string, cfg config.Server) (*Server, error) {
 	}
 
 	server := &Server{
-		name:      name,
-		cfg:       cfg,
-		scheduler: scheduler,
-		stop:      make(chan bool),
-		sessions:  make(map[string]*session.Session),
+		name:          name,
+		cfg:           cfg,
+		scheduler:     scheduler,
+		stop:          make(chan bool),
+		done:          make(chan struct{}),
+		sessions:      make(map[string]*session.Session),
+		sessionClosed: make(chan *session.Session, SESSION_CLOSE_QUEUE),
+		watcherStop:   make(chan struct{}),
+		watcherDone:   make(chan struct{}),
 	}
 
 	/* Add access if needed */
@@ -168,6 +197,8 @@ func (this *Server) Start() error {
 	this.scheduler.Start()
 	this.serve()
 
+	go this.watchClosedSessions()
+
 	go func() {
 
 		ticker := time.NewTicker(CLEANUP_EVERY)
@@ -183,11 +214,18 @@ func (this *Server) Start() error {
 
 				ticker.Stop()
 
+				/*
+				 * Stop accepting new packets first, so no new sessions can be
+				 * created while we are tearing the existing ones down.
+				 */
 				this.serverConn.Close()
 
-				this.scheduler.StatsHandler.Stop()
-				this.scheduler.Stop()
-
+				/*
+				 * Finalize every live session exactly once while holding the
+				 * session lock. Each finalization decrements the backend
+				 * connection counter synchronously through the still-running
+				 * scheduler, so all counters are drained before it stops.
+				 */
 				this.mu.Lock()
 				for k, s := range this.sessions {
 					delete(this.sessions, k)
@@ -195,12 +233,57 @@ func (this *Server) Start() error {
 				}
 				this.mu.Unlock()
 
+				/* Stop the close watcher now that no session can finalize */
+				close(this.watcherStop)
+				<-this.watcherDone
+
+				/* Stop stats first, then the scheduler that feeds it */
+				this.scheduler.StatsHandler.Stop()
+				this.scheduler.Stop()
+				<-this.scheduler.Done()
+
+				close(this.done)
 				return
 			}
 		}
 	}()
 
 	return nil
+}
+
+/**
+ * watchClosedSessions removes finalized sessions immediately and refreshes
+ * the stats panel session count as soon as a session releases its backend
+ * connection, rather than waiting for the periodic cleanup tick.
+ */
+func (this *Server) watchClosedSessions() {
+	defer close(this.watcherDone)
+
+	for {
+		select {
+		case <-this.watcherStop:
+			return
+		case s := <-this.sessionClosed:
+			this.handleSessionClosed(s)
+		}
+	}
+}
+
+/**
+ * handleSessionClosed removes the finalized session unless it has already
+ * been replaced by a newer session for the same client, then republishes the
+ * current session count to the stats panel.
+ */
+func (this *Server) handleSessionClosed(s *session.Session) {
+	this.mu.Lock()
+	defer this.mu.Unlock()
+
+	key := s.Key()
+	if cur, ok := this.sessions[key]; ok && cur == s {
+		delete(this.sessions, key)
+	}
+
+	this.reportConnectionsLocked()
 }
 
 /**
@@ -258,6 +341,14 @@ func (this *Server) serve() {
 				continue
 			}
 
+			/*
+			 * The socket may deliver buffered packets after shutdown has
+			 * started; do not create new sessions for them.
+			 */
+			if atomic.LoadUint32(&this.stopped) == 1 {
+				return
+			}
+
 			if this.access != nil {
 				if !this.access.Allows(&clientAddr.IP) {
 					log.Debug("Client disallowed to connect: ", clientAddr.IP)
@@ -296,7 +387,28 @@ func (this *Server) cleanup() {
 
 	}
 
-	this.scheduler.StatsHandler.Connections <- uint(len(this.sessions))
+	this.reportConnectionsLocked()
+}
+
+/*
+ * reportConnectionsLocked pushes the current session count to the stats
+ * handler. Caller must hold this.mu. The send is guarded by the stopped flag
+ * because the stats handler closes its channels on shutdown and a late send
+ * would panic.
+ */
+func (this *Server) reportConnectionsLocked() {
+	if atomic.LoadUint32(&this.stopped) == 1 {
+		return
+	}
+
+	select {
+	case this.scheduler.StatsHandler.Connections <- uint(len(this.sessions)):
+	default:
+		/*
+		 * The stats handler consumes every value but may be busy; leaving the
+		 * previous observed value is preferable to blocking the session lock.
+		 */
+	}
 }
 
 /**
@@ -352,6 +464,11 @@ func (this *Server) getOrCreateSession(cfg session.Config, clientAddr *net.UDPAd
 	this.mu.Lock()
 	defer this.mu.Unlock()
 
+	/* Do not create sessions once shutdown has started */
+	if atomic.LoadUint32(&this.stopped) == 1 {
+		return nil, fmt.Errorf("Server is stopped")
+	}
+
 	s, ok := this.sessions[key]
 
 	//session exists and is not done yet
@@ -359,9 +476,16 @@ func (this *Server) getOrCreateSession(cfg session.Config, clientAddr *net.UDPAd
 		return s, nil
 	}
 
-	//session exists but should be replaced with a new one
+	/*
+	 * A done-but-not-yet-cleaned session exists for this client. Finalize it
+	 * synchronously while still holding the session lock: its backend
+	 * connection counter is released before the new session can increment
+	 * one, so the same client can never hold two counts at once and the old
+	 * session cannot subtract the new session's count afterwards.
+	 */
 	if ok {
-		go func() { s.Close() }()
+		s.Close()
+		delete(this.sessions, key)
 	}
 
 	conn, backend, err := this.electAndConnect(nil, clientAddr)
@@ -369,16 +493,33 @@ func (this *Server) getOrCreateSession(cfg session.Config, clientAddr *net.UDPAd
 		return nil, fmt.Errorf("Could not elect/connect to backend: %v", err)
 	}
 
-	s = session.NewSession(clientAddr, conn, *backend, this.scheduler, cfg)
+	s = session.NewSession(clientAddr, conn, *backend, this.scheduler, cfg, this.enqueueSessionClosed)
 	if !cfg.Transparent {
 		s.ListenResponses(this.serverConn)
 	}
 
 	this.sessions[key] = s
 
-	this.scheduler.StatsHandler.Connections <- uint(len(this.sessions))
+	this.reportConnectionsLocked()
 
 	return s, nil
+}
+
+/*
+ * enqueueSessionClosed is the onClose callback handed to every session. It
+ * never blocks the finalizing goroutine: a full notification queue simply
+ * drops the event because the periodic cleanup goroutine will still remove
+ * the session and refresh the panel.
+ */
+func (this *Server) enqueueSessionClosed(s *session.Session) {
+	if atomic.LoadUint32(&this.stopped) == 1 {
+		return
+	}
+
+	select {
+	case this.sessionClosed <- s:
+	default:
+	}
 }
 
 /**
@@ -426,8 +567,67 @@ func (this *Server) fireAndForget(pool *connPool, clientAddr *net.UDPAddr, buf [
 }
 
 /**
- * Stop, dropping all connections
+ * Stop, dropping all connections. Safe to call multiple times.
  */
 func (this *Server) Stop() {
-	this.stop <- true
+	this.stopOnce.Do(func() {
+		this.stop <- true
+	})
+}
+
+/**
+ * Done returns a channel closed when the server has fully stopped: all
+ * sessions have been finalized and the scheduler loop has exited.
+ */
+func (this *Server) Done() <-chan struct{} {
+	return this.done
+}
+
+/**
+ * IsStopped reports whether the server has begun (or completed) shutdown.
+ */
+func (this *Server) IsStopped() bool {
+	return atomic.LoadUint32(&this.stopped) == 1
+}
+
+/**
+ * Addr returns the address the server is listening on.
+ */
+func (this *Server) Addr() net.Addr {
+	if this.serverConn == nil {
+		return nil
+	}
+	return this.serverConn.LocalAddr()
+}
+
+/**
+ * Name returns the server name (also used as its stats handler key).
+ */
+func (this *Server) Name() string {
+	return this.name
+}
+
+/**
+ * Scheduler exposes the scheduler, mainly for observability in tests.
+ */
+func (this *Server) Scheduler() *scheduler.Scheduler {
+	return this.scheduler
+}
+
+/**
+ * ActiveSessions returns the session count currently shown on the stats
+ * panel, read race-safely from the stats handler.
+ */
+func (this *Server) ActiveSessions() uint {
+	return this.scheduler.StatsHandler.ActiveConnections()
+}
+
+/**
+ * SessionCount returns the number of sessions currently tracked by the
+ * server, including sessions whose finalization has not yet been cleaned up.
+ */
+func (this *Server) SessionCount() int {
+	this.mu.Lock()
+	defer this.mu.Unlock()
+	return len(this.sessions)
 }

@@ -7,6 +7,8 @@ package healthcheck
  */
 
 import (
+	"sync"
+
 	"github.com/yyyar/gobetween/config"
 	"github.com/yyyar/gobetween/core"
 )
@@ -58,8 +60,9 @@ type Healthcheck struct {
 	/* Current check workers */
 	workers []*Worker
 
-	/* Channel to handle stop */
-	stop chan bool
+	/* Closed when stop is requested; close-once so Stop never blocks */
+	stop     chan struct{}
+	stopOnce sync.Once
 }
 
 /**
@@ -92,7 +95,7 @@ func New(strategy string, cfg config.HealthcheckConfig) *Healthcheck {
 		In:      make(chan []core.Target),
 		Out:     make(chan CheckResult),
 		workers: []*Worker{},
-		stop:    make(chan bool),
+		stop:    make(chan struct{}),
 	}
 
 	return &h
@@ -205,8 +208,11 @@ func (this *Healthcheck) InitialBackendHealthCheckStatus() HealthCheckStatus {
 }
 
 /**
- * Stop healthcheck
+ * Stop healthcheck. Safe to call multiple times; never blocks because the
+ * stop channel is closed once rather than sent to.
  */
 func (this *Healthcheck) Stop() {
-	this.stop <- true
+	this.stopOnce.Do(func() {
+		close(this.stop)
+	})
 }

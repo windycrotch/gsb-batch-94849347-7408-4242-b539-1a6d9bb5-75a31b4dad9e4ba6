@@ -19,7 +19,13 @@ const (
 )
 
 var (
-	metricsDisabled bool = false
+	/*
+	 * Metrics are inert until Start() is called with an enabled config. This
+	 * defaults to true so components (and embedded/library usage or tests)
+	 * that never started a metrics endpoint do not panic on nil gauge
+	 * vectors; Start() flips it off when metrics are actually enabled.
+	 */
+	metricsDisabled bool = true
 	log                  = logging.For("metrics")
 
 	buildInfo *prometheus.GaugeVec

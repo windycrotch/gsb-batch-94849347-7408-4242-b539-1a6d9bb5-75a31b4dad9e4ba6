@@ -8,6 +8,7 @@ package stats
 
 import (
 	"fmt"
+	"sync/atomic"
 	"time"
 
 	"github.com/yyyar/gobetween/core"
@@ -52,6 +53,13 @@ type Handler struct {
 
 	/* Input channel for latest stats */
 	ServerStats chan counters.BandwidthStats
+
+	/*
+	 * Race-safe mirror of latestStats.ActiveConnections, updated by the
+	 * handler goroutine and readable by any observer without touching the
+	 * unsynchronized latestStats struct.
+	 */
+	activeConnections atomic.Uint64
 }
 
 /**
@@ -131,6 +139,7 @@ func (this *Handler) Start() {
 			/* New sever connections count available */
 			case connections := <-this.Connections:
 				this.latestStats.ActiveConnections = connections
+				this.activeConnections.Store(uint64(connections))
 
 				metrics.ReportHandleConnectionsChange(fmt.Sprintf("%s", this.Name), connections)
 
@@ -152,4 +161,13 @@ func (this *Handler) Start() {
  */
 func (this *Handler) Stop() {
 	this.stopChan <- true
+}
+
+/**
+ * ActiveConnections returns the most recently reported server session count
+ * in a race-safe way (readable from any goroutine, even while the handler
+ * loop is running).
+ */
+func (this *Handler) ActiveConnections() uint {
+	return uint(this.activeConnections.Load())
 }
