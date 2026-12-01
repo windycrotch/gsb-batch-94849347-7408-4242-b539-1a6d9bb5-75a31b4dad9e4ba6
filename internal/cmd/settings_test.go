@@ -1,12 +1,14 @@
 package cmd_test
 
 import (
+	"bytes"
 	"os"
 	"path/filepath"
 	"testing"
 
 	"github.com/cerberauth/vulnapi/config"
 	"github.com/cerberauth/vulnapi/internal/cmd"
+	"github.com/cerberauth/vulnapi/scan"
 	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -135,4 +137,19 @@ func TestResolveScanSettings_EnvWithoutFile(t *testing.T) {
 	t.Chdir(t.TempDir())
 	_, err := cmd.ResolveScanSettings(newSettingsCmd(t, "--env", "production"))
 	assert.ErrorContains(t, err, "--env requires a configuration file")
+}
+
+func TestPrintFilteredChecks(t *testing.T) {
+	c := newSettingsCmd(t)
+	buf := &bytes.Buffer{}
+	c.SetErr(buf)
+	settings := &cmd.ScanSettings{}
+
+	settings.PrintFilteredChecks(c, scan.FilteredChecks{ByName: 2, BySeverity: 1})
+	assert.Contains(t, buf.String(), "2 check(s) did not run: excluded by --scans/--exclude-scans")
+	assert.Contains(t, buf.String(), "1 check(s) did not run: below the severity threshold")
+
+	buf.Reset()
+	settings.PrintFilteredChecks(c, scan.FilteredChecks{})
+	assert.Empty(t, buf.String())
 }

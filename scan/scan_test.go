@@ -339,6 +339,129 @@ func TestScanExecuteWithIncludeScansKeepsDependency(t *testing.T) {
 	assert.Equal(t, "test-finding", report.Findings[0].Parameter)
 }
 
+// TestScanExecuteWithIncludeScansDependencyDataFlows guards the whole
+// dependency contract under --scans: the dependency of a kept check runs
+// even though it matches no --scans pattern, the data it produces stays
+// readable by the dependent check through the result store, and it counts
+// as run — not as filtered — in the scan's FilteredChecks.
+func TestScanExecuteWithIncludeScansDependencyDataFlows(t *testing.T) {
+	op := operation.MustNewOperation(http.MethodGet, "http://localhost:8080/", nil, nil)
+	operations := operation.Operations{op}
+	s, _ := scan.NewScan(harnessx.New(), operations, &scan.ScanOptions{
+		IncludeScans: []string{"dependent-handler"},
+	})
+	s.AddCheck(harnessx.Check{
+		ID: "data-provider",
+		Run: func(_ context.Context, _ harnessx.Target, _ harnessx.ResultStore) (harnessx.Result, error) {
+			return harnessx.DataResult("shared-data"), nil
+		},
+	}, nil)
+	s.AddCheck(harnessx.Check{
+		ID:        "dependent-handler",
+		DependsOn: []harnessx.CheckID{"data-provider"},
+		Run: func(_ context.Context, _ harnessx.Target, store harnessx.ResultStore) (harnessx.Result, error) {
+			data, ok := harnessx.GetData[string](store, "data-provider")
+			if !ok {
+				return harnessx.Result{}, errors.New("dependency data missing")
+			}
+			return harnessx.Result{Data: &finding.Finding{Parameter: data}}, nil
+		},
+	}, nil)
+	s.AddCheck(harnessx.Check{
+		ID: "unrelated-handler",
+		Run: func(_ context.Context, _ harnessx.Target, _ harnessx.ResultStore) (harnessx.Result, error) {
+			return harnessx.Result{Data: &finding.Finding{Parameter: "unrelated-finding"}}, nil
+		},
+	}, nil)
+
+	report, errs, err := s.Execute(context.TODO(), nil)
+
+	require.NoError(t, err)
+	assert.Empty(t, errs)
+	require.Equal(t, 1, len(report.Findings))
+	assert.Equal(t, "shared-data", report.Findings[0].Parameter)
+	// the dependency ran (kept through the DependsOn closure); only the
+	// unrelated check was filtered out, by name
+	assert.Equal(t, scan.FilteredChecks{ByName: 1}, s.FilteredChecks)
+	// only the kept check is user-visible in the report coverage
+	assert.Equal(t, 1, report.Coverage.Run)
+}
+
+// TestScanExecuteWithIncludeScansDependencyFindingsNotReported guards the
+// report side of dependency retention: a check that runs only as the
+// dependency of a kept check was filtered out by the user, so its own
+// findings and coverage must not leak into the report.
+func TestScanExecuteWithIncludeScansDependencyFindingsNotReported(t *testing.T) {
+	op := operation.MustNewOperation(http.MethodGet, "http://localhost:8080/", nil, nil)
+	operations := operation.Operations{op}
+	s, _ := scan.NewScan(harnessx.New(), operations, &scan.ScanOptions{
+		IncludeScans: []string{"dependent-handler"},
+	})
+	s.AddCheck(harnessx.Check{
+		ID: "dependency-handler",
+		Run: func(_ context.Context, _ harnessx.Target, _ harnessx.ResultStore) (harnessx.Result, error) {
+			return harnessx.Result{Data: &finding.Finding{Parameter: "dependency-finding"}}, nil
+		},
+	}, nil)
+	s.AddCheck(harnessx.Check{
+		ID:        "dependent-handler",
+		DependsOn: []harnessx.CheckID{"dependency-handler"},
+		Run: func(_ context.Context, _ harnessx.Target, _ harnessx.ResultStore) (harnessx.Result, error) {
+			return harnessx.Result{Data: &finding.Finding{Parameter: "dependent-finding"}}, nil
+		},
+	}, nil)
+
+	report, errs, err := s.Execute(context.TODO(), nil)
+
+	require.NoError(t, err)
+	assert.Empty(t, errs)
+	require.Equal(t, 1, len(report.Findings))
+	assert.Equal(t, "dependent-finding", report.Findings[0].Parameter)
+	assert.Equal(t, scan.FilteredChecks{}, s.FilteredChecks)
+	assert.Equal(t, reportx.Coverage{Run: 1}, report.Coverage)
+}
+
+// TestScanExecuteInternalCheckUnaffectedByFilters guards that internal
+// (data-provider) checks are never subject to --scans/MinSeverity: the
+// internal check runs, its data reaches the dependent check, and it counts
+// neither as filtered nor in the report coverage.
+func TestScanExecuteInternalCheckUnaffectedByFilters(t *testing.T) {
+	op := operation.MustNewOperation(http.MethodGet, "http://localhost:8080/", nil, nil)
+	operations := operation.Operations{op}
+	minSeverity := 5.0
+	s, _ := scan.NewScan(harnessx.New(), operations, &scan.ScanOptions{
+		IncludeScans: []string{"user-check"},
+		MinSeverity:  &minSeverity,
+	})
+	s.AddCheck(harnessx.Check{
+		ID:       "internal-fetch",
+		Internal: true,
+		Run: func(_ context.Context, _ harnessx.Target, _ harnessx.ResultStore) (harnessx.Result, error) {
+			return harnessx.DataResult("internal-data"), nil
+		},
+	}, nil)
+	s.AddCheck(harnessx.Check{
+		ID:        "user-check",
+		DependsOn: []harnessx.CheckID{"internal-fetch"},
+		Run: func(_ context.Context, _ harnessx.Target, store harnessx.ResultStore) (harnessx.Result, error) {
+			data, ok := harnessx.GetData[string](store, "internal-fetch")
+			if !ok {
+				return harnessx.Result{}, errors.New("internal check data missing")
+			}
+			return harnessx.Result{Data: &finding.Finding{Parameter: data}}, nil
+		},
+	}, &checkdef.CheckDef{ID: "user-check", CVSSScore: 7.0})
+
+	report, errs, err := s.Execute(context.TODO(), nil)
+
+	require.NoError(t, err)
+	assert.Empty(t, errs)
+	require.Equal(t, 1, len(report.Findings))
+	assert.Equal(t, "internal-data", report.Findings[0].Parameter)
+	assert.Equal(t, scan.FilteredChecks{}, s.FilteredChecks)
+	assert.Equal(t, reportx.Coverage{Run: 1}, report.Coverage)
+}
+
 // TestScanExecuteWithMinSeverityFiltersLowSeverityChecks guards the new
 // severity-based check filtering: a check whose static CVSS score is below
 // MinSeverity must not run, while one at or above it does.
@@ -402,6 +525,133 @@ func TestScanExecuteWithMinSeverityKeepsLowSeverityDependency(t *testing.T) {
 	assert.Empty(t, errs)
 	require.Equal(t, 1, len(report.Findings))
 	assert.Equal(t, "high-finding", report.Findings[0].Parameter)
+}
+
+// TestScanExecuteWithMinSeverityAndIncludeScans guards the combination of
+// the severity threshold with --scans: the threshold only eliminates
+// user-visible checks that passed the name filter, a check both filters
+// would eliminate counts once toward the name filter, and
+// ByName + BySeverity equals the registered checks minus the ones that ran.
+func TestScanExecuteWithMinSeverityAndIncludeScans(t *testing.T) {
+	op := operation.MustNewOperation(http.MethodGet, "http://localhost:8080/", nil, nil)
+	operations := operation.Operations{op}
+	minSeverity := 5.0
+	s, _ := scan.NewScan(harnessx.New(), operations, &scan.ScanOptions{
+		IncludeScans: []string{"kept-handler", "low-severity-kept-handler"},
+		MinSeverity:  &minSeverity,
+	})
+	addFindingCheck := func(id string, cvss float64) {
+		s.AddCheck(harnessx.Check{
+			ID: harnessx.CheckID(id),
+			Run: func(_ context.Context, _ harnessx.Target, _ harnessx.ResultStore) (harnessx.Result, error) {
+				return harnessx.Result{Data: &finding.Finding{Parameter: id + "-finding"}}, nil
+			},
+		}, &checkdef.CheckDef{ID: id, CVSSScore: cvss})
+	}
+	addFindingCheck("kept-handler", 7.0)              // matches --scans, above threshold: runs
+	addFindingCheck("low-severity-kept-handler", 2.0) // matches --scans, below threshold: filtered by severity
+	addFindingCheck("other-high-handler", 9.0)        // no --scans match: filtered by name
+	addFindingCheck("other-low-handler", 1.0)         // both filters match: counted once, by name
+
+	report, errs, err := s.Execute(context.TODO(), nil)
+
+	require.NoError(t, err)
+	assert.Empty(t, errs)
+	require.Equal(t, 1, len(report.Findings))
+	assert.Equal(t, "kept-handler-finding", report.Findings[0].Parameter)
+	assert.Equal(t, scan.FilteredChecks{ByName: 2, BySeverity: 1}, s.FilteredChecks)
+	assert.Equal(t, reportx.Coverage{Run: 1}, report.Coverage)
+}
+
+// TestScanExecuteTwiceDoesNotAccumulateFilteredChecks guards that the
+// filter coverage of a Scan is recomputed on every Execute: running the
+// same Scan twice must report the same FilteredChecks, not their sum.
+func TestScanExecuteTwiceDoesNotAccumulateFilteredChecks(t *testing.T) {
+	op := operation.MustNewOperation(http.MethodGet, "http://localhost:8080/", nil, nil)
+	operations := operation.Operations{op}
+	minSeverity := 5.0
+	s, _ := scan.NewScan(harnessx.New(), operations, &scan.ScanOptions{
+		IncludeScans: []string{"kept-handler", "low-severity-kept-handler"},
+		MinSeverity:  &minSeverity,
+	})
+	addFindingCheck := func(id string, cvss float64) {
+		s.AddCheck(harnessx.Check{
+			ID: harnessx.CheckID(id),
+			Run: func(_ context.Context, _ harnessx.Target, _ harnessx.ResultStore) (harnessx.Result, error) {
+				return harnessx.Result{Data: &finding.Finding{Parameter: id + "-finding"}}, nil
+			},
+		}, &checkdef.CheckDef{ID: id, CVSSScore: cvss})
+	}
+	addFindingCheck("kept-handler", 7.0)
+	addFindingCheck("low-severity-kept-handler", 2.0)
+	addFindingCheck("other-handler", 9.0)
+
+	for i := 0; i < 2; i++ {
+		report, errs, err := s.Execute(context.TODO(), nil)
+
+		require.NoError(t, err)
+		assert.Empty(t, errs)
+		require.Equal(t, 1, len(report.Findings))
+		assert.Equal(t, "kept-handler-finding", report.Findings[0].Parameter)
+		assert.Equal(t, scan.FilteredChecks{ByName: 1, BySeverity: 1}, s.FilteredChecks, "execution %d must not accumulate", i+1)
+		assert.Equal(t, reportx.Coverage{Run: 1}, report.Coverage)
+	}
+}
+
+// TestScanExecute_SkipUnknownScansAllUnmatched guards the edge of
+// SkipUnknownScans: even when every --scans pattern is unknown, the scan
+// still completes with a valid (empty) report instead of an error, and the
+// unmatched patterns are recorded.
+func TestScanExecute_SkipUnknownScansAllUnmatched(t *testing.T) {
+	op := operation.MustNewOperation(http.MethodGet, "http://localhost:8080/", nil, nil)
+	s, _ := scan.NewScan(harnessx.New(), operation.Operations{op}, &scan.ScanOptions{
+		IncludeScans:     []string{"enterprise.check", "legacy.check"},
+		SkipUnknownScans: true,
+	})
+	s.AddCheck(harnessx.Check{
+		ID:    "test-handler",
+		Scope: harnessx.ScopePerResource,
+		RunResource: func(_ context.Context, _ harnessx.Target, _ harnessx.Resource, _ harnessx.ResultStore) (harnessx.Result, error) {
+			return harnessx.Result{Data: &finding.Finding{Parameter: "test-finding"}}, nil
+		},
+	}, nil)
+
+	report, errs, err := s.Execute(context.TODO(), nil)
+
+	require.NoError(t, err)
+	assert.Empty(t, errs)
+	require.NotNil(t, report)
+	assert.Empty(t, report.Findings)
+	assert.Equal(t, []string{"enterprise.check", "legacy.check"}, s.UnknownScans)
+	assert.Equal(t, scan.FilteredChecks{ByName: 1}, s.FilteredChecks)
+}
+
+// TestScanGetOperationsScansWithMinSeverity guards that the progress
+// bookkeeping (OperationsScans) agrees with the run set: a check below the
+// severity threshold never runs, so it must not be counted either.
+func TestScanGetOperationsScansWithMinSeverity(t *testing.T) {
+	op := operation.MustNewOperation(http.MethodGet, "http://localhost:8080/", nil, nil)
+	operations := operation.Operations{op}
+	minSeverity := 5.0
+	s, _ := scan.NewScan(harnessx.New(), operations, &scan.ScanOptions{
+		MinSeverity: &minSeverity,
+	})
+	newCheck := func(id string) harnessx.Check {
+		return harnessx.Check{
+			ID:    harnessx.CheckID(id),
+			Scope: harnessx.ScopePerResource,
+			RunResource: func(_ context.Context, _ harnessx.Target, _ harnessx.Resource, _ harnessx.ResultStore) (harnessx.Result, error) {
+				return harnessx.Result{}, nil
+			},
+		}
+	}
+	s.AddCheck(newCheck("low-severity-handler"), &checkdef.CheckDef{ID: "low-severity-handler", CVSSScore: 2.0})
+	s.AddCheck(newCheck("high-severity-handler"), &checkdef.CheckDef{ID: "high-severity-handler", CVSSScore: 7.0})
+
+	operationsScans := s.GetOperationsScans()
+
+	require.Equal(t, 1, len(operationsScans))
+	assert.Equal(t, "high-severity-handler", operationsScans[0].CheckID)
 }
 
 // TestScanExecuteWithIncludeScansMatchingNothingFails guards the other side:

@@ -48,6 +48,19 @@ type ScanOptions struct {
 	ToolVersion string
 }
 
+// FilteredChecks counts the registered checks the most recent Execute did
+// not run, by the filter that excluded them: ByName for
+// --scans/--exclude-scans, BySeverity for MinSeverity. A check both filters
+// would have excluded counts once, toward ByName. Internal (data-provider)
+// checks are never counted, and a filtered-out check that ran anyway as a
+// dependency of a kept check counts as run, not filtered — so
+// ByName + BySeverity always equals the number of registered checks minus
+// the number that actually ran.
+type FilteredChecks struct {
+	ByName     int
+	BySeverity int
+}
+
 type Scan struct {
 	*ScanOptions
 
@@ -57,6 +70,10 @@ type Scan struct {
 	OperationsScans []OperationScan
 
 	UnknownScans []string
+
+	// FilteredChecks is the filter coverage of the most recent Execute. It
+	// is recomputed (not accumulated) on every Execute.
+	FilteredChecks FilteredChecks
 
 	harnessxChecks []harnessx.Check
 	checkDefs      map[harnessx.CheckID]checkdef.CheckDef
@@ -132,13 +149,18 @@ func (s *Scan) GetOperationsScans() []OperationScan {
 // data-provider checks other checks depend on).
 //
 // check is always registered with the harnessx engine, even when it doesn't
-// match --scans/--exclude-scans: Execute lets the engine decide the final
-// run set via RunOption, which keeps a check's dependencies intact even if
-// they wouldn't otherwise match the filter (see runOptions). OperationsScans
-// — used for progress reporting — still only counts checks that match, plus
-// internal (data-provider) checks, which are never user-selectable.
+// match --scans/--exclude-scans/MinSeverity: Execute lets the engine decide
+// the final run set via the filter in filterChecks, which keeps a check's
+// dependencies intact even if they wouldn't otherwise match the filters.
+// OperationsScans — used for progress reporting — still only counts checks
+// that match the filters, plus internal (data-provider) checks, which are
+// never user-selectable.
 func (s *Scan) AddCheck(check harnessx.Check, def *checkdef.CheckDef) *Scan {
-	if !check.Internal && (isInternalCheckID(string(check.ID)) || s.shouldAddScan(string(check.ID))) {
+	score := check.CVSSScore
+	if def != nil {
+		score = def.CVSSScore
+	}
+	if !check.Internal && (isInternalCheckID(string(check.ID)) || (s.shouldAddScan(string(check.ID)) && s.passesMinSeverity(score))) {
 		if check.RunResource != nil {
 			for _, op := range s.Operations {
 				s.OperationsScans = append(s.OperationsScans, OperationScan{
@@ -177,19 +199,22 @@ func (s *Scan) Execute(ctx context.Context, scanCallback func(operationScan *Ope
 		scanCallback = func(operationScan *OperationScan) {}
 	}
 
-	adapter := &harnessxReporter{
-		title:       s.Title,
-		toolVersion: s.ToolVersion,
-		checkDefs:   s.checkDefs,
-		callback:    scanCallback,
-	}
-
 	if err := s.checkIncludeScansMatch(); err != nil {
 		return nil, nil, err
 	}
 
 	loaderCheck := newOperationsLoaderCheck(s.Operations)
-	checks := s.filterChecks(append([]harnessx.Check{loaderCheck}, s.harnessxChecks...))
+	checks, reportable := s.filterChecks(append([]harnessx.Check{loaderCheck}, s.harnessxChecks...))
+	s.FilteredChecks = s.filteredChecksStats(checks)
+
+	adapter := &harnessxReporter{
+		title:       s.Title,
+		toolVersion: s.ToolVersion,
+		checkDefs:   s.checkDefs,
+		reportable:  reportable,
+		callback:    scanCallback,
+	}
+
 	operationsPerScan.Record(ctx, float64(len(s.Operations)))
 	s.recordCheckRuns(ctx, checks)
 
@@ -323,23 +348,49 @@ func (s *Scan) matchesIncludeScans(scanID string) bool {
 	return false
 }
 
+// passesMinSeverity reports whether a check with the given static CVSS
+// score reaches the MinSeverity threshold (or there is none).
+func (s *Scan) passesMinSeverity(score float64) bool {
+	return s.MinSeverity == nil || score >= *s.MinSeverity
+}
+
 // filterChecks translates --scans/--exclude-scans/MinSeverity into the
-// checks passed to Engine.RunScenario. Unlike harnessx.Engine.Run,
-// RunScenario runs scenario.Checks as-is with no built-in filtering, so
-// Scan applies --scans/--exclude-scans (via shouldAddScan) and MinSeverity
-// (checks carry their static CVSSScore directly — mirrored from def in
-// AddCheck — so no lookup into checkDefs is needed here) itself, keeping
-// internal (data-provider) checks unconditionally and pulling in the
-// transitive DependsOn closure of whatever's kept — otherwise a kept check
-// could depend on one that got filtered out and fail with
-// harnessx.ErrUnknownDependency, and a run whose filters match nothing would
-// drop even the loader and error with harnessx.ErrNoChecks, which internal
-// checks are never meant to be subject to.
-func (s *Scan) filterChecks(checks []harnessx.Check) []harnessx.Check {
+// checks passed to Engine.RunScenario, and returns alongside the set of
+// reportable checks: the user-visible checks that pass the filters, whose
+// findings, errors and coverage belong in the report. Unlike
+// harnessx.Engine.Run, RunScenario runs scenario.Checks as-is with no
+// built-in filtering, so Scan applies --scans/--exclude-scans (via
+// shouldAddScan) and MinSeverity (checks carry their static CVSSScore
+// directly — mirrored from def in AddCheck — so no lookup into checkDefs is
+// needed here) itself, keeping internal (data-provider) checks
+// unconditionally and pulling in the transitive DependsOn closure of
+// whatever's kept — otherwise a kept check could depend on one that got
+// filtered out and fail with harnessx.ErrUnknownDependency, and a run whose
+// filters match nothing would drop even the loader and error with
+// harnessx.ErrNoChecks, which internal checks are never meant to be subject
+// to. A dependency kept only through the closure runs — its intermediate
+// data stays readable downstream — but is not reportable: a check the
+// filters excluded must not appear in the report.
+func (s *Scan) filterChecks(checks []harnessx.Check) ([]harnessx.Check, map[harnessx.CheckID]struct{}) {
 	hasScanFilter := len(s.IncludeScans) > 0 || len(s.ExcludeScans) > 0
 	hasSeverityFilter := s.MinSeverity != nil
+
+	reportable := make(map[harnessx.CheckID]struct{}, len(checks))
+	for _, c := range checks {
+		if c.Internal || isInternalCheckID(string(c.ID)) {
+			continue
+		}
+		if hasScanFilter && !s.shouldAddScan(string(c.ID)) {
+			continue
+		}
+		if hasSeverityFilter && !s.passesMinSeverity(c.CVSSScore) {
+			continue
+		}
+		reportable[c.ID] = struct{}{}
+	}
+
 	if !hasScanFilter && !hasSeverityFilter {
-		return checks
+		return checks, reportable
 	}
 
 	byID := make(map[harnessx.CheckID]harnessx.Check, len(checks))
@@ -347,24 +398,14 @@ func (s *Scan) filterChecks(checks []harnessx.Check) []harnessx.Check {
 		byID[c.ID] = c
 	}
 
-	keep := func(c harnessx.Check) bool {
-		if isInternalCheckID(string(c.ID)) {
-			return true
-		}
-		if hasScanFilter && !s.shouldAddScan(string(c.ID)) {
-			return false
-		}
-		if hasSeverityFilter && c.CVSSScore < *s.MinSeverity {
-			return false
-		}
-		return true
-	}
-
 	selected := make(map[harnessx.CheckID]struct{}, len(checks))
 	for _, c := range checks {
-		if keep(c) {
+		if c.Internal || isInternalCheckID(string(c.ID)) {
 			selected[c.ID] = struct{}{}
 		}
+	}
+	for id := range reportable {
+		selected[id] = struct{}{}
 	}
 
 	queue := make([]harnessx.CheckID, 0, len(selected))
@@ -393,7 +434,35 @@ func (s *Scan) filterChecks(checks []harnessx.Check) []harnessx.Check {
 			filtered = append(filtered, c)
 		}
 	}
-	return filtered
+	return filtered, reportable
+}
+
+// filteredChecksStats counts the registered checks missing from the run set
+// checks, by the filter that excluded them — name filters first when both
+// apply, so every check counts once. Internal checks are never counted.
+// The result replaces Scan.FilteredChecks on each Execute, so repeated
+// executions of the same Scan never accumulate.
+func (s *Scan) filteredChecksStats(run []harnessx.Check) FilteredChecks {
+	running := make(map[harnessx.CheckID]struct{}, len(run))
+	for _, c := range run {
+		running[c.ID] = struct{}{}
+	}
+
+	var stats FilteredChecks
+	for _, c := range s.harnessxChecks {
+		if c.Internal || isInternalCheckID(string(c.ID)) {
+			continue
+		}
+		if _, ok := running[c.ID]; ok {
+			continue
+		}
+		if !s.shouldAddScan(string(c.ID)) {
+			stats.ByName++
+		} else {
+			stats.BySeverity++
+		}
+	}
+	return stats
 }
 
 // validateScanPattern returns an error for a malformed --scans or

@@ -45,11 +45,16 @@ func newOperationsLoaderCheck(ops operation.Operations) harnessx.Check {
 
 // harnessxReporter bridges harnessx's live Reporter hooks to reportx: it
 // accumulates reportx.Findings as checks complete and builds the final
-// *reportx.Report once the scan finishes.
+// *reportx.Report once the scan finishes. Only reportable checks — the
+// user-visible checks that passed the scan filters — contribute findings,
+// errors and coverage: a check that ran only as the dependency of a kept
+// check must not leak into the report. A nil reportable set reports every
+// check.
 type harnessxReporter struct {
 	title       string
 	toolVersion string
 	checkDefs   map[harnessx.CheckID]checkdef.CheckDef
+	reportable  map[harnessx.CheckID]struct{}
 
 	mu        sync.Mutex
 	target    string
@@ -59,6 +64,15 @@ type harnessxReporter struct {
 	reportErr error
 
 	callback func(*OperationScan)
+}
+
+// isReportable reports whether the check's results belong in the report.
+func (a *harnessxReporter) isReportable(id harnessx.CheckID) bool {
+	if a.reportable == nil {
+		return true
+	}
+	_, ok := a.reportable[id]
+	return ok
 }
 
 func (a *harnessxReporter) OnScanStart(target harnessx.Target, _ int) {
@@ -79,7 +93,14 @@ func (a *harnessxReporter) OnCheckComplete(result harnessx.Result) {
 			}
 		}
 		a.mu.Unlock()
-	} else if findings := resultFindings(result); len(findings) > 0 {
+		return
+	}
+
+	if !a.isReportable(result.CheckID) {
+		return
+	}
+
+	if findings := resultFindings(result); len(findings) > 0 {
 		def := a.checkDefs[result.CheckID]
 
 		a.mu.Lock()
@@ -142,12 +163,13 @@ func (a *harnessxReporter) OnScanComplete(summary harnessx.ScanSummary) {
 
 // scanStatus lists the checks that errored and counts run, skipped and
 // errored checks, so a failed check does not read as "no issue" in the
-// report. Internal checks are left out. Callers must hold a.mu.
+// report. Internal checks and checks that ran only as dependencies of kept
+// checks (not reportable) are left out. Callers must hold a.mu.
 func (a *harnessxReporter) scanStatus(results []harnessx.Result) ([]reportx.ScanError, reportx.Coverage) {
 	var scanErrors []reportx.ScanError
 	var coverage reportx.Coverage
 	for _, result := range results {
-		if isInternalCheckID(string(result.CheckID)) {
+		if isInternalCheckID(string(result.CheckID)) || !a.isReportable(result.CheckID) {
 			continue
 		}
 

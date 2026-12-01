@@ -159,3 +159,14 @@ func (s *ScanSettings) PrintUnknownScans(cmd *cobra.Command, unknown []string) {
 		cmd.PrintErrln("Info: scan " + pattern + " of the configuration file is not available in this build and is skipped")
 	}
 }
+
+// PrintFilteredChecks reports how many registered checks the scan filters
+// kept from running, so a narrowed scan does not read as full coverage.
+func (s *ScanSettings) PrintFilteredChecks(cmd *cobra.Command, filtered scan.FilteredChecks) {
+	if filtered.ByName > 0 {
+		cmd.PrintErrf("Info: %d check(s) did not run: excluded by --scans/--exclude-scans\n", filtered.ByName)
+	}
+	if filtered.BySeverity > 0 {
+		cmd.PrintErrf("Info: %d check(s) did not run: below the severity threshold\n", filtered.BySeverity)
+	}
+}

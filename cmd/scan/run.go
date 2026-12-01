@@ -48,6 +48,7 @@ func executeScan(cmd *cobra.Command, s *scan.Scan, settings *internalCmd.ScanSet
 		telemetryx.Fatal(cmd, telemetryx.Reason(err, "error-executing-scenario"))
 	}
 	settings.PrintUnknownScans(cmd, s.UnknownScans)
+	settings.PrintFilteredChecks(cmd, s.FilteredChecks)
 
 	if err := internalCmd.WriteReport(ctx, cmd, reporter, settings); err != nil {
 		telemetryx.Fatal(cmd, telemetryx.Reason(err, "error-printing-report"))
