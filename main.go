@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
-	"github.com/yutopp/go-rtmp"
 	"io"
 	"net"
 	"os"
@@ -17,6 +16,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/yutopp/go-rtmp"
 )
 
 var (
@@ -108,17 +109,28 @@ func autoExpire() {
 
 func handleConn(h *Handler) error {
 	sp := strings.Split(h.Url.Path, "/")
+	// A valid inbound URL is /<mode>/... ; leading slash yields an empty
+	// first element, so a usable path has at least mode + one more segment.
+	if len(sp) < 2 || sp[1] == "" {
+		return fmt.Errorf("unexpected route path: %q", h.Url.Path)
+	}
 
 	var err error
 
 	switch sp[1] {
 	case "direct":
+		if len(sp) < 4 || sp[2] == "" || sp[3] == "" {
+			return fmt.Errorf("invalid direct route, want /direct/<host>/<path>: %q", h.Url.Path)
+		}
 		h.Logln("Inbound - direct forwarding.")
 		err = handleDirect(h, sp[2], sp[3])
 	case "record":
 		h.Logln("Inbound - recording only.")
 		err = handleRecord(h)
 	case "profile":
+		if len(sp) < 3 || sp[2] == "" {
+			return fmt.Errorf("invalid profile route, want /profile/<name>: %q", h.Url.Path)
+		}
 		h.Logln("Inbound - profile:", sp[2])
 		err = handleProfile(h, *profileDir, sp[2])
 	default:
@@ -141,16 +153,15 @@ func handleDirect(h *Handler, host, path string) error {
 	if err != nil {
 		return err
 	}
+	h.AddEndpoint(ep)
 
 	flvFile, err := CreateFlvFile(*outDir, fmt.Sprint(h.Time))
 	if err != nil {
+		// Do not leak the already connected remote on recording setup failure.
+		h.Close()
 		return err
 	}
-
-	h.Endpoints = []Endpoint{
-		flvFile,
-		ep,
-	}
+	h.AddEndpoint(flvFile)
 
 	return nil
 }
@@ -162,9 +173,7 @@ func handleRecord(h *Handler) error {
 		return err
 	}
 
-	h.Endpoints = []Endpoint{
-		flvFile,
-	}
+	h.AddEndpoint(flvFile)
 
 	return nil
 }
@@ -196,17 +205,20 @@ func handleProfile(h *Handler, profileDir, profileName string) error {
 		}
 	}
 
-	var endpoints []Endpoint
-
+	// Establish endpoints one by one. A remote that refuses the connection or
+	// rejects connect/createStream/publish is skipped and logged; every other
+	// endpoint is still attempted. DialRemote closes any partially established
+	// connection itself, so a skipped remote leaks nothing.
 	for i, remote := range profile.Remotes {
 		h.Logln("Endpoint", i, "connecting:", remote.Host)
 
 		ep, err := DialRemote(h, remote.Host, remote.Path, remote.Key)
 		if err != nil {
-			return err
+			h.Logln("Endpoint", i, "skipped, failed to establish:", remote.Host, "-", err)
+			continue
 		}
 
-		endpoints = append(endpoints, ep)
+		h.AddEndpoint(ep)
 	}
 
 	if profile.Recording {
@@ -214,12 +226,18 @@ func handleProfile(h *Handler, profileDir, profileName string) error {
 		if err != nil {
 			return err
 		}
-		endpoints = append(endpoints, flvFile)
+		h.AddEndpoint(flvFile)
 	}
 
-	h.Endpoints = endpoints
+	// Every remote refused (or none were configured) and recording did not add
+	// an endpoint: there is nowhere to send the stream. End the session with an
+	// observable error instead of silently dropping every frame.
+	if len(h.Endpoints) == 0 {
+		return fmt.Errorf("profile %q: all endpoints failed to establish; no endpoint available", profileName)
+	}
 
 	for i, webhook := range profile.Webhooks["afterClose"] {
+		i, webhook := i, webhook
 		h.HooksOnClose = append(h.HooksOnClose, func() {
 			h.Logln("Webhook afterClose - requesting index", i, "url:", webhook.URL)
 			err := DoWebhook(h, webhook)
@@ -237,6 +255,8 @@ func handleProfile(h *Handler, profileDir, profileName string) error {
 			return err
 		}
 	}
+
+	h.Logln("Streaming continues with", len(h.Endpoints), "active endpoint(s).")
 
 	return nil
 }

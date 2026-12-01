@@ -6,20 +6,30 @@ package main
 
 import (
 	"bytes"
+	"os"
+	"path/filepath"
+	"sync"
+
 	"github.com/yutopp/go-flv"
 	flvtag "github.com/yutopp/go-flv/tag"
 	rtmpmsg "github.com/yutopp/go-rtmp/message"
-	"os"
-	"path/filepath"
 )
 
 type FlvFile struct {
+	name string
+
 	File *os.File
 	Enc  *flv.Encoder
+
+	closeOnce sync.Once
 }
 
+func (e *FlvFile) Name() string { return e.name }
+
 func CreateFlvFile(baseDir, filename string) (*FlvFile, error) {
-	f, err := os.Create(filepath.Join(baseDir, filename+".flv"))
+	path := filepath.Join(baseDir, filename+".flv")
+
+	f, err := os.Create(path)
 	if err != nil {
 		return nil, err
 	}
@@ -31,13 +41,21 @@ func CreateFlvFile(baseDir, filename string) (*FlvFile, error) {
 	}
 
 	return &FlvFile{
+		name: "recording(" + path + ")",
 		File: f,
 		Enc:  enc,
 	}, nil
 }
 
+// Close closes the recording file exactly once. A closed file is never written
+// again: managedEndpoint rejects every write once it has been closed. The
+// file is flushed to disk before closing so its full content is observable by
+// the expiration cleaner and any later reader.
 func (e *FlvFile) Close() {
-	_ = e.File.Close()
+	e.closeOnce.Do(func() {
+		_ = e.File.Sync()
+		_ = e.File.Close()
+	})
 }
 
 func (e *FlvFile) WriteAudio(timestamp uint32, payload []byte) error {

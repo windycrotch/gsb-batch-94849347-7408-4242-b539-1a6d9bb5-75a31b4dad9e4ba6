@@ -128,6 +128,39 @@ Profile location: `./profile/jellyterra.json`
 - `string`
 - `base64`
 
+### Endpoint failure isolation
+
+Remotes and the recording are established one by one. A remote that refuses the
+connection (or rejects `connect`/`createStream`/`publish`) is **skipped and
+logged**, and every remaining endpoint is still established. As long as at
+least one endpoint comes up, streaming starts normally. If every endpoint
+fails, the session ends with an observable error instead of running with
+nowhere to send.
+
+While streaming, a write failure on one endpoint only **deactivates that
+endpoint**: it is never written again, while every other endpoint keeps
+receiving the following audio, video and metadata frames. When the last active
+endpoint fails, the session terminates with an error rather than continuing
+silently.
+
+On client disconnect (or session failure) every established endpoint is closed
+exactly once, recording files are flushed and closed (so the expiration
+cleaner can age them out by their timestamped name), and each `afterClose`
+webhook fires exactly once.
+
+Typical log lines:
+
+```
+1749123456123456 Endpoint 0 skipped, failed to establish: 10.0.0.1:1935 - dial tcp ...: connectex: No connection could be made ...
+1749123456123456 Endpoint remote(10.0.0.2:1935/live) established.
+1749123456123456 Endpoint recording(./rec/1749123456123456.flv) established.
+1749123456123456 Streaming continues with 2 active endpoint(s).
+1749123456123456 Endpoint remote(10.0.0.2:1935/live) deactivated after write failure: remote connection lost: EOF
+1749123456123456 Endpoint remote(10.0.0.2:1935/live) closed.
+1749123456123456 Endpoint recording(./rec/1749123456123456.flv) closed.
+1749123456123456 Closed.
+```
+
 ### Example
 
 Server: `rtmp://rtmp-pioneer.jellyterra.com/profile/jellyterra`
