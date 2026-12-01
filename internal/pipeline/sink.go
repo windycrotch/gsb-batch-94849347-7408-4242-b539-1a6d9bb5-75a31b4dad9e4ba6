@@ -56,6 +56,26 @@ type Direct struct {
 	Img *image.NRGBA
 }
 
+// ScratchReleaser is implemented by sinks built with Params.Protected set.
+// ScratchRelease gives back the temporary output image of a protected
+// decode: a failed or cancelled decode calls it to drop the partial image,
+// FinalizeOutput calls it after copying the finished pixels into the
+// caller's dst. Sinks without a pooled scratch return nil, so the call is
+// always safe.
+type ScratchReleaser interface {
+	ScratchRelease() func()
+}
+
+// ReleaseScratch drops the temporary output image (if any) of a protected
+// decode that failed or was cancelled.
+func ReleaseScratch(s Sink) {
+	if r, ok := s.(ScratchReleaser); ok {
+		if release := r.ScratchRelease(); release != nil {
+			release()
+		}
+	}
+}
+
 // NewDirect returns a Direct sink for img.
 func NewDirect(img *image.NRGBA) *Direct { return &Direct{Img: img} }
 

@@ -186,6 +186,43 @@ type call struct {
 	// ctx cancels the decode (DecodeContext); nil if it cannot be
 	// cancelled.
 	ctx context.Context
+	// reused is set by the pipeline when dst's backing array actually
+	// holds the output (its capacity was large enough). decodeInto uses it
+	// to distinguish a reused buffer from a fresh allocation.
+	reused *bool
+}
+
+// protected reports whether the caller's dst memory must stay untouched
+// until the decode succeeds. A cancellable entry with a dst protects it
+// even with a context that can never be done (context.Background): the
+// bitstream itself can still fail mid-frame, and a stopped decode must not
+// leave partial rows in the caller's image. A nil dst or a plain
+// non-cancellable DecodeInto has nothing to protect.
+func (c call) protected() bool {
+	return c.ctx != nil && c.dst != nil
+}
+
+// releaseScratch returns the temporary output image of a protected decode
+// to the pool after a failure or a cancellation. The caller's dst is not
+// touched.
+func releaseScratch(sink pipeline.Sink) {
+	pipeline.ReleaseScratch(sink)
+}
+
+// finalize copies the finished pixels of a protected decode into the
+// caller's dst and gives the temporary image back to the pool. Without
+// protection the decoded image is returned as is. The pipeline has already
+// recorded through Params.Reused whether dst's buffer was taken.
+func finalize(sink pipeline.Sink, result func() *image.NRGBA, cl call) *image.NRGBA {
+	img := result()
+	if !cl.protected() {
+		return img
+	}
+	var release func()
+	if r, ok := sink.(pipeline.ScratchReleaser); ok {
+		release = r.ScratchRelease()
+	}
+	return pipeline.FinalizeOutput(img, cl.dst, release)
 }
 
 func (d *Decoder) decode(c call) (*image.NRGBA, error) {
@@ -224,6 +261,8 @@ func (d *Decoder) decodeLossless(parsed *container.Image, cl call) (*image.NRGBA
 		Flip:        c.Flip,
 		Premultiply: true,
 		Dst:         cl.dst,
+		Protected:   cl.protected(),
+		Reused:      cl.reused,
 	}
 	if c.UseCropping {
 		p.Crop = image.Rect(c.CropLeft, c.CropTop, c.CropLeft+c.CropWidth, c.CropTop+c.CropHeight)
@@ -236,9 +275,10 @@ func (d *Decoder) decodeLossless(parsed *container.Image, cl call) (*image.NRGBA
 		return nil, err
 	}
 	if err := vp8l.DecodeWithOptions(parsed.VP8L, cl.wrap(sink), &vp8l.Options{UseThreads: c.UseThreads}); err != nil {
+		releaseScratch(sink)
 		return nil, err
 	}
-	return result(), nil
+	return finalize(sink, result, cl), nil
 }
 
 func (d *Decoder) decodeLossy(parsed *container.Image, cl call) (*image.NRGBA, error) {
@@ -278,7 +318,7 @@ func (d *Decoder) decodeLossy(parsed *container.Image, cl call) (*image.NRGBA, e
 			opts.BypassFiltering = true
 		}
 	}
-	if sink, result, err = pipeline.NewSink(pipeline.Params{SrcW: cw, SrcH: ch, ScaleW: sw, ScaleH: sh, Flip: c.Flip, Dst: cl.dst}); err != nil {
+	if sink, result, err = pipeline.NewSink(pipeline.Params{SrcW: cw, SrcH: ch, ScaleW: sw, ScaleH: sh, Flip: c.Flip, Dst: cl.dst, Protected: cl.protected(), Reused: cl.reused}); err != nil {
 		return nil, err
 	}
 
@@ -296,6 +336,7 @@ func (d *Decoder) decodeLossy(parsed *container.Image, cl call) (*image.NRGBA, e
 	case c.UseScaling:
 		ys, ok := sink.(pipeline.YUVSink)
 		if !ok {
+			releaseScratch(sink)
 			return nil, status.InvalidParam("scaling sink does not accept YUV")
 		}
 		ad := &yuvAdapter{sink: ys, alpha: la, top: crop.Min.Y, left: crop.Min.X, alphaStride: w, ctx: cl.ctx}
@@ -307,9 +348,10 @@ func (d *Decoder) decodeLossy(parsed *container.Image, cl call) (*image.NRGBA, e
 		err = vp8.DecodeRegion(parsed.VP8, nil, &opts, crop, cl.wrap(sink))
 	}
 	if err != nil {
+		releaseScratch(sink)
 		return nil, err
 	}
-	return result(), nil
+	return finalize(sink, result, cl), nil
 }
 
 // yuvAdapter forwards the Y'CbCr rows of the VP8 decoder (and the matching

@@ -74,6 +74,22 @@ type Params struct {
 	// newOutput): no allocation when cap(Dst.Pix) is large enough. Dst
 	// itself is never modified.
 	Dst *image.NRGBA
+	// Protected keeps Dst's pixel memory untouched until the decode
+	// succeeds. It is set for cancellable decodes (DecodeContext,
+	// DecodeIntoContext): a cancelled decode stops mid-frame, so rows
+	// written straight into Dst.Pix would leave a partially decoded
+	// picture behind. With Protected set a large enough Dst lends no
+	// memory at all; the sink uses a pooled scratch image instead (see
+	// newProtectedOutput), and SinkResult hands the finished pixels over
+	// once the whole frame decoded. A Dst that is nil or too small to be
+	// reused cannot be affected either way.
+	Protected bool
+	// Reused, when non-nil, is set to true by the sink if the output
+	// image is actually backed by Dst's pixel memory (its capacity was
+	// large enough), and stays false when a new image was allocated. The
+	// caller reads it after NewSink to know whether Dst must receive the
+	// decoded headers on success.
+	Reused *bool
 }
 
 // SnapCropForYUV returns r with its top-left corner rounded down to even
@@ -138,6 +154,8 @@ func NewSink(p Params) (Sink, func() *image.NRGBA, error) {
 			premult: p.Premultiply,
 		}
 		s.reuse = p.Dst
+		s.protected = p.Protected
+		s.didReuse = p.Reused
 		s.work = getWork(resample.BufferSize(w, 4))
 		if err := s.rs.Init(cw, ch, w, h, 4, *s.work); err != nil {
 			s.releaseWork()
@@ -150,7 +168,7 @@ func NewSink(p Params) (Sink, func() *image.NRGBA, error) {
 		return nil, nil, err
 	}
 	if !p.Flip && cw == p.SrcW && ch == p.SrcH {
-		d := &lazyDirect{w: cw, h: ch, reuse: p.Dst}
+		d := &lazyDirect{w: cw, h: ch, reuse: p.Dst, protected: p.Protected, didReuse: p.Reused}
 		return d, d.image, nil
 	}
 	s := &cropSink{
@@ -159,6 +177,8 @@ func NewSink(p Params) (Sink, func() *image.NRGBA, error) {
 		fullWidth: cw == p.SrcW,
 	}
 	s.reuse = p.Dst
+	s.protected = p.Protected
+	s.didReuse = p.Reused
 	return s, s.image, nil
 }
 
@@ -188,14 +208,21 @@ func checkRescalerSize(w int) error {
 // allocates the (possibly huge) output frame. libwebp likewise validates the
 // frame headers before WebPAllocateDecBuffer.
 type lazyDirect struct {
-	img   *image.NRGBA
-	w, h  int
-	reuse *image.NRGBA // Params.Dst
+	img       *image.NRGBA
+	w, h      int
+	reuse     *image.NRGBA // Params.Dst
+	protected bool         // Params.Protected
+	didReuse  *bool        // Params.Reused
+	release   func()
 }
 
 func (d *lazyDirect) image() *image.NRGBA {
 	if d.img == nil {
-		d.img = newOutput(d.w, d.h, d.reuse)
+		if d.protected {
+			d.img, d.release = newProtectedOutput(d.w, d.h, d.reuse, d.didReuse)
+		} else {
+			d.img = newOutput(d.w, d.h, d.reuse, d.didReuse)
+		}
 	}
 	return d.img
 }
@@ -216,6 +243,13 @@ func (d *lazyDirect) Commit(y, n int) error { return nil }
 
 // NeedRows implements Sink.
 func (d *lazyDirect) NeedRows() int { return d.h }
+
+// ScratchRelease implements ScratchReleaser.
+func (d *lazyDirect) ScratchRelease() func() {
+	release := d.release
+	d.release = nil
+	return release
+}
 
 // scratchPool recycles row-batch buffers between decodes.
 var scratchPool sync.Pool // of *[]byte
@@ -247,6 +281,9 @@ type base struct {
 	dst        *image.NRGBA
 	dstW, dstH int
 	reuse      *image.NRGBA // Params.Dst
+	protected  bool         // Params.Protected
+	didReuse   *bool        // Params.Reused
+	releaseOut func()       // returns a protected scratch image to outputPool
 }
 
 func newBase(srcW int, crop image.Rectangle, dstW, dstH int) base {
@@ -264,7 +301,11 @@ func newBase(srcW int, crop image.Rectangle, dstW, dstH int) base {
 // out returns the output image, allocating it on the first call.
 func (b *base) out() *image.NRGBA {
 	if b.dst == nil {
-		b.dst = newOutput(b.dstW, b.dstH, b.reuse)
+		if b.protected {
+			b.dst, b.releaseOut = newProtectedOutput(b.dstW, b.dstH, b.reuse, b.didReuse)
+		} else {
+			b.dst = newOutput(b.dstW, b.dstH, b.reuse, b.didReuse)
+		}
 	}
 	return b.dst
 }
@@ -314,6 +355,13 @@ type cropSink struct {
 }
 
 func (s *cropSink) image() *image.NRGBA { return s.out() }
+
+// ScratchRelease implements ScratchReleaser.
+func (s *cropSink) ScratchRelease() func() {
+	release := s.releaseOut
+	s.releaseOut = nil
+	return release
+}
 
 // Buffer implements Sink.
 func (s *cropSink) Buffer(y, n int) []byte {
@@ -395,6 +443,13 @@ func (s *scaleSink) releaseWork() {
 }
 
 func (s *scaleSink) image() *image.NRGBA { return s.out() }
+
+// ScratchRelease implements ScratchReleaser.
+func (s *scaleSink) ScratchRelease() func() {
+	release := s.releaseOut
+	s.releaseOut = nil
+	return release
+}
 
 // Buffer implements Sink.
 func (s *scaleSink) Buffer(y, n int) []byte { return s.scratchRows(n) }

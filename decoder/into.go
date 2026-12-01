@@ -31,32 +31,47 @@ import "image"
 // dst is treated as raw memory: its previous Rect and Stride are ignored.
 // For an output of w x h pixels (after cropping and scaling), when
 // cap(dst.Pix) >= 4*w*h the pixels are written to dst.Pix[:4*w*h] without
-// allocating or clearing anything; otherwise a new buffer is allocated. On
+// allocating or clearing anything; otherwise a new buffer is allocated, the
+// returned image is that new image and dst is left completely unchanged
+// (its Pix header, Stride and Rect, and the bytes they reference). On
 // success dst.Pix is set to that w x h image (keeping the capacity of a
 // reused buffer), dst.Stride to 4*w and dst.Rect to (0, 0)-(w, h); crop,
 // scale and flip options apply as for Decode. Do not pass a SubImage: its
 // Pix starts at the sub-image origin, so the decoded pixels would overwrite
 // the rest of the parent image.
 //
-// On error the dst fields are left unchanged, but the bytes of the memory
-// dst.Pix refers to (up to its capacity) may have been partially
-// overwritten.
+// On error the dst fields are left unchanged. A plain DecodeInto may still
+// have overwritten some of the bytes the Pix memory holds (the rows decoded
+// before the failure); the cancellable DecodeIntoContext never does: it
+// decodes into a temporary image and only copies the finished pixels over
+// once the whole frame succeeded, so after a cancellation dst is exactly as
+// it was before the call.
 //
-// The returned image is dst itself: decoding into dst again overwrites it.
-// dst must not be used by other goroutines during the call. A nil dst
-// makes DecodeInto behave like Decode (a new image is allocated).
+// The returned image is dst itself when its buffer was reused: decoding into
+// dst again overwrites it. dst must not be used by other goroutines during
+// the call. A nil dst makes DecodeInto behave like Decode (a new image is
+// allocated).
 func (d *Decoder) DecodeInto(dst *image.NRGBA) (*image.NRGBA, error) {
 	return d.decodeInto(call{dst: dst})
 }
 
 func (d *Decoder) decodeInto(c call) (*image.NRGBA, error) {
+	var reused bool
+	c.reused = &reused
 	img, err := d.decode(c)
 	if err != nil {
+		// Nothing must have been committed to dst: a plain error may only
+		// touch its backing bytes, a protected decode uses a scratch image.
 		return nil, &statusError{prefix: "cannot decode picture", err: err}
 	}
-	if c.dst == nil {
+	if c.dst == nil || !reused {
+		// No destination given, or dst was too small and a fresh image was
+		// allocated: dst must stay completely untouched.
 		return img, nil
 	}
-	c.dst.Pix, c.dst.Stride, c.dst.Rect = img.Pix, img.Stride, img.Rect
+	// dst's memory holds the decoded pixels. Set its headers and return it.
+	c.dst.Pix = img.Pix
+	c.dst.Stride = img.Stride
+	c.dst.Rect = img.Rect
 	return c.dst, nil
 }

@@ -151,13 +151,22 @@ func TestDecodeContext(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewDecoder: %v", err)
 	}
-	dst := &image.NRGBA{}
+	// A large enough dst so that its memory is reused on the successful
+	// decode below; an expired context must still leave it untouched. Its
+	// Pix spans the full backing array, like a buffer a caller keeps reusing.
+	pix := make([]byte, len(want.(*image.NRGBA).Pix)+64)
+	dst := &image.NRGBA{Pix: pix}
+	dstBefore := *dst
+	dstPix := bytes.Clone(dst.Pix)
 	_, err = dec.DecodeIntoContext(dctx, dst)
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("DecodeIntoContext(expired) error = %v, want %v", err, context.DeadlineExceeded)
 	}
-	if !reflect.DeepEqual(&image.NRGBA{}, dst) {
-		t.Fatalf("DecodeIntoContext(expired) changed dst: Rect %v, Stride %d, len(Pix) %d, want a zero image.NRGBA", dst.Rect, dst.Stride, len(dst.Pix))
+	if !bytes.Equal(dstPix, dst.Pix) {
+		t.Fatalf("DecodeIntoContext(expired) changed dst pixel bytes: Rect %v, Stride %d, len(Pix) %d, want its pre-call state", dst.Rect, dst.Stride, len(dst.Pix))
+	}
+	if dstBefore.Stride != dst.Stride || dstBefore.Rect != dst.Rect || len(dstBefore.Pix) != len(dst.Pix) {
+		t.Fatalf("DecodeIntoContext(expired) changed dst headers: Rect %v, Stride %d, len(Pix) %d, want %v/%d/%d", dst.Rect, dst.Stride, len(dst.Pix), dstBefore.Rect, dstBefore.Stride, len(dstBefore.Pix))
 	}
 	img, err := dec.DecodeIntoContext(context.Background(), dst)
 	if err != nil {

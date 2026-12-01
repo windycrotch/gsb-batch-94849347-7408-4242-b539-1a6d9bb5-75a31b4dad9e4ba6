@@ -93,12 +93,29 @@ func TestDecodeIntoMatchesDecode(t *testing.T) {
 			for _, extra := range sizes {
 				c := n + extra
 				dst := dirty(c)
+				before := *dst
 				got, err := newDec(t, data, o).DecodeInto(dst)
 				if err != nil {
 					t.Fatalf("%s %+v: DecodeInto: %v", file, o, err)
 				}
-				if got != dst {
-					t.Fatalf("%s %+v cap %d: DecodeInto returned %p, want dst %p", file, o, c, got, dst)
+				if c >= n {
+					// The buffer fits: DecodeInto reuses its memory and
+					// returns dst itself.
+					if got != dst {
+						t.Fatalf("%s %+v cap %d: DecodeInto returned %p, want dst %p", file, o, c, got, dst)
+					}
+					if cap(got.Pix) != c {
+						t.Errorf("%s %+v: buffer not reused: cap %d, want %d", file, o, cap(got.Pix), c)
+					}
+				} else {
+					// The buffer is too small: a new image is returned and
+					// dst is left completely untouched.
+					if got == dst {
+						t.Fatalf("%s %+v cap %d: DecodeInto returned the undersized dst itself, want a new image", file, o, c)
+					}
+					if !reflect.DeepEqual(before, *dst) {
+						t.Errorf("%s %+v cap %d: undersized dst was modified", file, o, c)
+					}
 				}
 				if got.Rect != want.Rect {
 					t.Fatalf("%s %+v: Rect = %v, want %v", file, o, got.Rect, want.Rect)
@@ -108,11 +125,6 @@ func TestDecodeIntoMatchesDecode(t *testing.T) {
 				}
 				if !bytes.Equal(want.Pix, got.Pix) {
 					t.Fatalf("%s %+v cap %d: pixels differ from Decode", file, o, c)
-				}
-				if c >= n {
-					if cap(got.Pix) != c {
-						t.Errorf("%s %+v: buffer not reused: cap %d, want %d", file, o, cap(got.Pix), c)
-					}
 				}
 			}
 		}

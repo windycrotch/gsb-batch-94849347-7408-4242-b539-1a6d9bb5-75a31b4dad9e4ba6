@@ -36,6 +36,12 @@ import (
 // and the error satisfies errors.Is(err, context.Canceled) (or
 // context.DeadlineExceeded); its status code is VP8_STATUS_USER_ABORT.
 // Helper goroutines (UseThreads) have exited when DecodeContext returns.
+//
+// DecodeIntoContext additionally keeps dst untouched until the decode
+// succeeds: rows are written into a temporary image, so a stopped decode
+// never leaves partially decoded rows in the caller's dst. After a
+// cancellation the Decoder is still usable — a following decode with a
+// live context produces the complete, correct picture.
 func (d *Decoder) DecodeContext(ctx context.Context) (image.Image, error) {
 	img, err := d.decodeInto(call{ctx: ctx})
 	if err != nil {

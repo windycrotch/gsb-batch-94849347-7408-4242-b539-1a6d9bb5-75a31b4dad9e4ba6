@@ -112,35 +112,35 @@ func TestTransformsReuse(t *testing.T) {
 }
 
 func TestNewOutput(t *testing.T) {
-	img := newOutput(3, 2, nil)
+	img := newOutput(3, 2, nil, nil)
 	if want := image.Rect(0, 0, 3, 2); want != img.Rect {
-		t.Errorf("newOutput(3, 2, nil).Rect = %v, want %v", img.Rect, want)
+		t.Errorf("newOutput(3, 2, nil, nil).Rect = %v, want %v", img.Rect, want)
 	}
 	if img.Stride != 12 {
-		t.Errorf("newOutput(3, 2, nil).Stride = %d, want 12", img.Stride)
+		t.Errorf("newOutput(3, 2, nil, nil).Stride = %d, want 12", img.Stride)
 	}
 	if len(img.Pix) != 24 {
-		t.Errorf("newOutput(3, 2, nil): len(Pix) = %d, want 24", len(img.Pix))
+		t.Errorf("newOutput(3, 2, nil, nil): len(Pix) = %d, want 24", len(img.Pix))
 	}
 
 	empty := &image.NRGBA{}
-	img = newOutput(1, 1, empty)
+	img = newOutput(1, 1, empty, nil)
 	if len(img.Pix) != 4 {
-		t.Errorf("newOutput(1, 1, empty): len(Pix) = %d, want 4", len(img.Pix))
+		t.Errorf("newOutput(1, 1, empty, nil): len(Pix) = %d, want 4", len(img.Pix))
 	}
 	if empty.Pix != nil {
-		t.Errorf("newOutput(1, 1, empty) set empty.Pix (len %d, cap %d), want nil", len(empty.Pix), cap(empty.Pix))
+		t.Errorf("newOutput(1, 1, empty, nil) set empty.Pix (len %d, cap %d), want nil", len(empty.Pix), cap(empty.Pix))
 	}
 
 	big := &image.NRGBA{Pix: make([]byte, 0, 100)}
-	img = newOutput(5, 5, big)
+	img = newOutput(5, 5, big, nil)
 	if len(img.Pix) != 100 {
-		t.Errorf("newOutput(5, 5, big): len(Pix) = %d, want 100", len(img.Pix))
+		t.Errorf("newOutput(5, 5, big, nil): len(Pix) = %d, want 100", len(img.Pix))
 	}
 	if &big.Pix[:1][0] != &img.Pix[0] {
-		t.Errorf("newOutput(5, 5, big): Pix %p, want the big.Pix buffer %p", &img.Pix[0], &big.Pix[:1][0])
+		t.Errorf("newOutput(5, 5, big, nil): Pix %p, want the big.Pix buffer %p", &img.Pix[0], &big.Pix[:1][0])
 	}
 	if len(big.Pix) != 0 {
-		t.Errorf("newOutput(5, 5, big): len(big.Pix) = %d, want 0", len(big.Pix))
+		t.Errorf("newOutput(5, 5, big, nil): len(big.Pix) = %d, want 0", len(big.Pix))
 	}
 }
