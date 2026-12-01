@@ -6,6 +6,7 @@ package wav
 import (
 	"errors"
 	"io"
+	"sync"
 	"time"
 
 	"zikichombo.org/sound"
@@ -15,19 +16,23 @@ import (
 
 // Decoder encapsulates state for decoding and seeking
 // a (pcm) wav file.
+//
+// A Decoder is safe for concurrent use: Seek, Receive, Pos, When
+// and Close are serialised, and each call observes and advances
+// the logical read position atomically.
 type Decoder struct {
 	fmt    *Format
 	dChunk *chunk
 
-	r    ReadSeekerCloser
-	buf  []byte
-	p    int // buffer index
-	e    int // end of buffer (can be less than last bit of data)
-	n    int // number of buffers preceding current one
-	frms int // number of decoded frames
-	nFrm int // number of frames
-	//dFunc     func([]byte) float64
-	byteDepth int // byte depth
+	r ReadSeekerCloser
+
+	mu        sync.Mutex
+	closed    bool
+	pos       int64 // next frame to be returned by Receive
+	cur       int64 // frame index at which the underlying reader is positioned
+	nFrm      int   // number of frames
+	frameSize int   // bytes per frame
+	buf       []byte
 }
 
 type ReadSeekerCloser interface {
@@ -57,24 +62,19 @@ func NewDecoder(r ReadSeekerCloser) (*Decoder, error) {
 	if e != nil {
 		return nil, e
 	}
-	nFrm := dc.length / (f.Bytes() * f.Channels())
+	bpf := f.Bytes() * f.Channels()
+	nFrm := dc.length / bpf
 
-	//df := f.Decoder()
-	bd := int(f.Bytes())
-	frameSize := f.Bytes() * f.Channels()
-	bufSize := frameSize * 1024
-	buf := make([]byte, bufSize)
+	// findChunk leaves r positioned at the first byte of the data chunk.
 	res := &Decoder{
-		fmt:    f,
-		dChunk: dc,
-		r:      r,
-		buf:    buf,
-		p:      0,
-		e:      0,
-		n:      0,
-		nFrm:   nFrm,
-		//dFunc:     df,
-		byteDepth: bd}
+		fmt:       f,
+		dChunk:    dc,
+		r:         r,
+		pos:       0,
+		cur:       0,
+		nFrm:      nFrm,
+		frameSize: bpf,
+		buf:       make([]byte, bpf*1024)}
 	return res, nil
 }
 
@@ -95,71 +95,89 @@ func (d *Decoder) Channels() int {
 }
 
 func (d *Decoder) Receive(dst []float64) (int, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.closed {
+		return 0, ErrClosed
+	}
 	nC := d.Channels()
 	if len(dst)%nC != 0 {
 		return 0, sound.ErrChannelAlignment
 	}
-	var err error
-	var c, f int
 	nF := len(dst) / nC
-	for i := range dst {
-		dst[c*nF+f], err = d.sample()
-		if err == io.EOF {
-			if i == 0 {
-				return 0, io.EOF
-			}
-			return f, nil
+	if nF == 0 {
+		return 0, nil
+	}
+	if d.pos >= int64(d.nFrm) {
+		return 0, io.EOF
+	}
+	frames := nF
+	if rem := int64(d.nFrm) - d.pos; int64(frames) > rem {
+		frames = int(rem)
+	}
+	if err := d.alignLocked(); err != nil {
+		return 0, err
+	}
+	need := frames * d.frameSize
+	if cap(d.buf) < need {
+		d.buf = make([]byte, need)
+	}
+	n, rerr := io.ReadFull(d.r, d.buf[:need])
+	got := n / d.frameSize
+	if got == 0 {
+		if rerr != nil && rerr != io.EOF && rerr != io.ErrUnexpectedEOF {
+			return 0, rerr
 		}
-		if err != nil {
-			return 0, err
-		}
-		c++
-		if c == nC {
-			c = 0
-			f++
+		// The data chunk was shorter than advertised; there is
+		// nothing more to decode at or after d.pos.
+		d.pos = int64(d.nFrm)
+		return 0, io.EOF
+	}
+	// Decode de-interleaved.  Per the sound.Source contract, a short
+	// read compacts n frames into the prefix dst[:n*Channels()].
+	stride := nF
+	if got < nF {
+		stride = got
+	}
+	bd := int(d.fmt.Codec.Bytes())
+	var vs [1]float64
+	for f := 0; f < got; f++ {
+		for c := 0; c < nC; c++ {
+			off := (f*nC + c) * bd
+			d.Codec().Decode(vs[:], d.buf[off:off+bd])
+			dst[c*stride+f] = vs[0]
 		}
 	}
-	return f, nil
+	d.pos += int64(got)
+	d.cur = d.pos
+	return got, nil
 }
 
-func (d *Decoder) sample() (float64, error) {
-	p, rd := d.p>>1, d.p&1 == 1
-	if !rd {
-		n, e := d.r.Read(d.buf)
-		if n > 0 {
-			d.e = n
-		} else if e == nil {
-			panic("read with 0 bytes no error")
-		} else {
-			return 0, e
-		}
+// alignLocked positions the underlying reader at d.pos if it is not
+// already there.  d.mu must be held.
+func (d *Decoder) alignLocked() error {
+	if d.cur == d.pos {
+		return nil
 	}
-	// here we have successfully read sometime in the past.
-	q := p + d.byteDepth
-	var vs [1]float64
-	d.Codec().Decode(vs[:], d.buf[p:q])
-	s := vs[0]
-	//s := d.dFunc(d.buf[p:q])
-	//fmt.Printf("decoded %d from buffer[%d:%d]\n", s, p, q)
-	if q == d.e {
-		d.p = 0
-		d.n++ // more precise: d.n += d.e and reinterpret d.n elsewhere?
-	} else {
-		d.p = (q << 1) | 1
+	if err := d.dChunk.Seek(d.r, d.pos*int64(d.frameSize)); err != nil {
+		return err
 	}
-	d.frms++
-
-	return s, nil
+	d.cur = d.pos
+	return nil
 }
 
 // sound.Seeker methods
 
+// Pos returns the frame index of the next frame that Receive
+// will return.
 func (d *Decoder) Pos() int64 {
-	q := int64((d.p >> 1)) / d.bpf()
-	o := int64(d.n*len(d.buf)) / d.bpf()
-	return int64(q + o)
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.pos
 }
 
+// When returns the time offset of the next frame that Receive
+// will return.
 func (d *Decoder) When() time.Duration {
 	p := d.Pos()
 	return time.Duration(p) * d.fdur()
@@ -173,26 +191,32 @@ func (d *Decoder) Duration() time.Duration {
 	return time.Duration(d.Len()) * d.fdur()
 }
 
+// Seek sets the position of the next frame to be returned by
+// Receive to frame f.  Seeking to or beyond the end of the data
+// is not an error; the next Receive will return io.EOF.
 func (d *Decoder) Seek(f int64) error {
-	bpf := d.bpf()
-	fpb := int64(len(d.buf)) / bpf
-	nBuf := f / fpb
-	m := f % fpb
-	rd := d.p&1 == 1
-
-	if e := d.dChunk.Seek(d.r, nBuf*int64(len(d.buf))); e != nil {
-		return e
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.closed {
+		return ErrClosed
 	}
-	if d.n == int(nBuf) && rd {
-		d.p = int(((m * bpf) << 1) | 1)
-		return nil
+	if f < 0 {
+		return errors.New("wav: cannot seek to negative frame")
 	}
-	d.n = int(nBuf)
-	d.p = int((m * bpf) << 1)
+	d.pos = f
 	return nil
 }
 
+// Close closes the decoder and the underlying file.  After Close,
+// no further reads, seeks or writes are performed on the underlying
+// file; Receive and Seek return ErrClosed.
 func (d *Decoder) Close() error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.closed {
+		return ErrClosed
+	}
+	d.closed = true
 	return d.r.Close()
 }
 

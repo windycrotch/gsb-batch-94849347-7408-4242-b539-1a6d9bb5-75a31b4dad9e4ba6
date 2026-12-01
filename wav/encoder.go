@@ -5,7 +5,9 @@ package wav
 
 import (
 	"encoding/binary"
+	"io"
 	"os"
+	"sync"
 
 	"zikichombo.org/sound"
 	"zikichombo.org/sound/freq"
@@ -20,6 +22,9 @@ type Encoder struct {
 	buf []byte
 	p   int
 	n   int64
+
+	mu     sync.Mutex
+	closed bool
 	//eFunc func([]byte, float64)
 }
 
@@ -66,6 +71,8 @@ func (e *Encoder) SampleRate() freq.T {
 
 // Put adds the sound sample s to the encoded stream, returning
 // an error if there is a problem.
+//
+// put must be called with e.mu held.
 func (e *Encoder) put(s float64) error {
 	bd := int(e.f.Codec.Bytes())
 	//e.eFunc(e.buf[e.p:e.p+bd], s)
@@ -73,10 +80,13 @@ func (e *Encoder) put(s float64) error {
 	e.n++
 	e.p += bd
 	if e.p == len(e.buf) {
-		_, err := e.w.Write(e.buf)
+		n, err := e.w.Write(e.buf)
 		//fmt.Printf("encoder writing buffer\n")
 		if err != nil {
 			return err
+		}
+		if n != len(e.buf) {
+			return io.ErrShortWrite
 		}
 		e.p = 0
 	}
@@ -84,6 +94,11 @@ func (e *Encoder) put(s float64) error {
 }
 
 func (e *Encoder) Send(src []float64) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.closed {
+		return ErrClosed
+	}
 	nC := e.Channels()
 	if len(src)%nC != 0 {
 		return sound.ErrChannelAlignment
@@ -111,32 +126,52 @@ func (e *Encoder) Send(src []float64) error {
 // returning an error if there is a problem.
 //
 // For wav files, the end of an encoding stream requires seeking and
-// writing meta data in the headers.
+// writing meta data in the headers.  If any step fails, the header
+// lengths are not patched up and the resulting file will not present
+// itself as a complete, consistent WAV stream.
 func (e *Encoder) Close() error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.closed {
+		return ErrClosed
+	}
+	e.closed = true
 	if e.p != 0 {
-		_, err := e.w.Write(e.buf[:e.p])
+		n, err := e.w.Write(e.buf[:e.p])
 		if err != nil {
+			e.w.Close()
 			return err
+		}
+		if n != e.p {
+			e.w.Close()
+			return io.ErrShortWrite
 		}
 	}
 	audioBytes := e.n * int64(e.f.Bytes())
 	_, err := e.w.Seek(4, os.SEEK_SET)
 	if err != nil {
+		e.w.Close()
 		return err
 	}
 	buf := make([]byte, 4)
-	binary.LittleEndian.PutUint32(buf, uint32(audioBytes)+uint32(e.f.chunkSize())+uint32(chunkHdrSize))
+	// RIFF length counts everything after the length field itself:
+	// the "WAVE" fourcc, the format chunk and the data chunk.
+	riffLen := uint32(audioBytes) + uint32(e.f.chunkSize()) + uint32(chunkHdrSize) + uint32(4)
+	binary.LittleEndian.PutUint32(buf, riffLen)
 	_, err = e.w.Write(buf)
 	if err != nil {
+		e.w.Close()
 		return err
 	}
 	_, err = e.w.Seek(hdrChunkSize+int64(e.f.chunkSize())+chunkHdrSize-4, os.SEEK_SET)
 	if err != nil {
+		e.w.Close()
 		return err
 	}
 	binary.LittleEndian.PutUint32(buf, uint32(audioBytes))
 	_, err = e.w.Write(buf)
 	if err != nil {
+		e.w.Close()
 		return err
 	}
 	return e.w.Close()
