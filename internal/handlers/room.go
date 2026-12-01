@@ -3,16 +3,13 @@ package handlers
 import (
 	"fmt"
 	"os"
+	"strconv"
 	"time"
-	"v/pkg/chat"
 	w "v/pkg/webrtc"
-
-	"crypto/sha256"
 
 	"github.com/gofiber/fiber/v2"
 	"github.com/gofiber/websocket/v2"
 	guuid "github.com/google/uuid"
-	"github.com/pion/webrtc/v3"
 )
 
 func RoomCreate(c *fiber.Ctx) error {
@@ -31,7 +28,8 @@ func Room(c *fiber.Ctx) error {
 		ws = "wss"
 	}
 
-	uuid, suuid, _ := createOrGetRoom(uuid)
+	room := w.GetOrCreateRoom(uuid)
+	suuid := room.StreamUUID()
 	return c.Render("peer", fiber.Map{
 		"RoomWebsocketAddr":   fmt.Sprintf("%s://%s/room/%s/websocket", ws, c.Hostname(), uuid),
 		"RoomLink":            fmt.Sprintf("%s://%s/room/%s", c.Protocol(), c.Hostname(), uuid),
@@ -48,38 +46,9 @@ func RoomWebsocket(c *websocket.Conn) {
 		return
 	}
 
-	_, _, room := createOrGetRoom(uuid)
+	room := w.AcquireRoom(uuid)
+	defer room.Release()
 	w.RoomConn(c, room.Peers)
-}
-
-func createOrGetRoom(uuid string) (string, string, *w.Room) {
-	w.RoomsLock.Lock()
-	defer w.RoomsLock.Unlock()
-
-	h := sha256.New()
-	h.Write([]byte(uuid))
-	suuid := fmt.Sprintf("%x", h.Sum(nil))
-
-	if room := w.Rooms[uuid]; room != nil {
-		if _, ok := w.Streams[suuid]; !ok {
-			w.Streams[suuid] = room
-		}
-		return uuid, suuid, room
-	}
-
-	hub := chat.NewHub()
-	p := &w.Peers{}
-	p.TrackLocals = make(map[string]*webrtc.TrackLocalStaticRTP)
-	room := &w.Room{
-		Peers: p,
-		Hub:   hub,
-	}
-
-	w.Rooms[uuid] = room
-	w.Streams[suuid] = room
-
-	go hub.Run()
-	return uuid, suuid, room
 }
 
 func RoomViewerWebsocket(c *websocket.Conn) {
@@ -88,33 +57,31 @@ func RoomViewerWebsocket(c *websocket.Conn) {
 		return
 	}
 
-	w.RoomsLock.Lock()
-	if peer, ok := w.Rooms[uuid]; ok {
-		w.RoomsLock.Unlock()
-		roomViewerConn(c, peer.Peers)
+	room := w.AcquireExistingRoom(uuid)
+	if room == nil {
 		return
 	}
-	w.RoomsLock.Unlock()
+	defer room.Release()
+	viewerConn(c, room.Peers)
 }
 
-func roomViewerConn(c *websocket.Conn, p *w.Peers) {
+// viewerConn reports the live viewer count once per second. The count is
+// incremented when the connection is established and decremented exactly
+// once when it ends (clean close, refresh or abnormal drop alike), so the
+// number always converges to the real set of connected viewers.
+func viewerConn(c *websocket.Conn, p *w.Peers) {
+	p.AddViewer()
+	defer p.RemoveViewer()
+
 	ticker := time.NewTicker(1 * time.Second)
 	defer ticker.Stop()
 	defer c.Close()
 
-	for {
-		select {
-		case <-ticker.C:
-			w, err := c.Conn.NextWriter(websocket.TextMessage)
-			if err != nil {
-				return
-			}
-			w.Write([]byte(fmt.Sprintf("%d", len(p.Connections))))
+	for range ticker.C {
+		err := c.WriteMessage(websocket.TextMessage,
+			[]byte(strconv.FormatInt(p.ViewerCount(), 10)))
+		if err != nil {
+			return
 		}
 	}
-}
-
-type websocketMessage struct {
-	Event string `json:"event"`
-	Data  string `json:"data"`
 }

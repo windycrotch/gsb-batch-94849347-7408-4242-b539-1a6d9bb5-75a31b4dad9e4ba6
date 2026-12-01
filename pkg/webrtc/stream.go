@@ -38,11 +38,11 @@ func StreamConn(c *websocket.Conn, p *Peers) {
 			Mutex: sync.Mutex{},
 		}}
 
-	p.ListLock.Lock()
-	p.Connections = append(p.Connections, newPeer)
-	p.ListLock.Unlock()
-
-	log.Println(p.Connections)
+	p.AddConnection(newPeer)
+	defer func() {
+		p.RemoveConnection(peerConnection)
+		p.SignalPeerConnections()
+	}()
 
 	peerConnection.OnICECandidate(func(i *webrtc.ICECandidate) {
 		if i == nil {

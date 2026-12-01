@@ -50,8 +50,10 @@ func Run() error {
 	app.Get("/stream/:suuid/viewer/websocket", websocket.New(handlers.StreamViewerWebsocket))
 	app.Static("/", "./assets")
 
+	w.RoomsLock.Lock()
 	w.Rooms = make(map[string]*w.Room)
 	w.Streams = make(map[string]*w.Room)
+	w.RoomsLock.Unlock()
 	go dispatchKeyFrames()
 	if *cert != "" {
 		return app.ListenTLS(*addr, *cert, *key)
@@ -61,7 +63,14 @@ func Run() error {
 
 func dispatchKeyFrames() {
 	for range time.NewTicker(time.Second * 3).C {
+		w.RoomsLock.RLock()
+		rooms := make([]*w.Room, 0, len(w.Rooms))
 		for _, room := range w.Rooms {
+			rooms = append(rooms, room)
+		}
+		w.RoomsLock.RUnlock()
+
+		for _, room := range rooms {
 			room.Peers.DispatchKeyFrame()
 		}
 	}

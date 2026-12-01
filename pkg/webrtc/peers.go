@@ -4,19 +4,12 @@ import (
 	"encoding/json"
 	"log"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gofiber/websocket/v2"
 	"github.com/pion/rtcp"
 	"github.com/pion/webrtc/v3"
-
-	"v/pkg/chat"
-)
-
-var (
-	RoomsLock sync.RWMutex
-	Rooms     map[string]*Room
-	Streams   map[string]*Room
 )
 
 var (
@@ -38,15 +31,59 @@ var (
 	}
 )
 
-type Room struct {
-	Peers *Peers
-	Hub   *chat.Hub
-}
-
 type Peers struct {
 	ListLock    sync.RWMutex
 	Connections []PeerConnectionState
 	TrackLocals map[string]*webrtc.TrackLocalStaticRTP
+
+	viewers int64
+}
+
+// AddViewer registers one connected viewer and returns the new count. Every
+// AddViewer must be paired with exactly one RemoveViewer when that viewer's
+// connection ends.
+func (p *Peers) AddViewer() int64 {
+	return atomic.AddInt64(&p.viewers, 1)
+}
+
+// RemoveViewer unregisters one viewer and returns the new count.
+func (p *Peers) RemoveViewer() int64 {
+	return atomic.AddInt64(&p.viewers, -1)
+}
+
+// ViewerCount returns the number of currently connected viewers.
+func (p *Peers) ViewerCount() int64 {
+	return atomic.LoadInt64(&p.viewers)
+}
+
+// AddConnection appends a peer connection to the shared list.
+func (p *Peers) AddConnection(pc PeerConnectionState) {
+	p.ListLock.Lock()
+	defer p.ListLock.Unlock()
+	p.Connections = append(p.Connections, pc)
+}
+
+// RemoveConnection drops every entry belonging to the given PeerConnection.
+// It is idempotent: removing an already-removed connection is a no-op, so a
+// connection can never be counted twice or go negative.
+func (p *Peers) RemoveConnection(peerConnection *webrtc.PeerConnection) {
+	p.ListLock.Lock()
+	defer p.ListLock.Unlock()
+
+	filtered := p.Connections[:0]
+	for _, conn := range p.Connections {
+		if conn.PeerConnection != peerConnection {
+			filtered = append(filtered, conn)
+		}
+	}
+	p.Connections = filtered
+}
+
+// ConnectionCount returns the number of tracked peer connections.
+func (p *Peers) ConnectionCount() int {
+	p.ListLock.RLock()
+	defer p.ListLock.RUnlock()
+	return len(p.Connections)
 }
 
 type PeerConnectionState struct {

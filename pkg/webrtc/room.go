@@ -38,12 +38,14 @@ func RoomConn(c *websocket.Conn, p *Peers) {
 			Mutex: sync.Mutex{},
 		}}
 
-	// Add our new PeerConnection to global list
-	p.ListLock.Lock()
-	p.Connections = append(p.Connections, newPeer)
-	p.ListLock.Unlock()
-
-	log.Println(p.Connections)
+	// Add our new PeerConnection to global list and remove it as soon as
+	// this connection handler returns, so a disconnected peer never
+	// lingers in the shared state.
+	p.AddConnection(newPeer)
+	defer func() {
+		p.RemoveConnection(peerConnection)
+		p.SignalPeerConnections()
+	}()
 
 	// Trickle ICE. Emit server candidate to client
 	peerConnection.OnICECandidate(func(i *webrtc.ICECandidate) {
