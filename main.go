@@ -11,15 +11,26 @@ import (
 	"time"
 )
 
+// shutdownTimeout bounds the whole graceful shutdown: in-flight requests get
+// this long to cancel their streams and reap their child processes before the
+// process exits anyway. Shutdown must never wait forever.
+const shutdownTimeout = 10 * time.Second
+
 func main() {
 	port := flag.String("port", getEnv("PORT", "8080"), "Server port")
 	ytdlpPath := flag.String("ytdlp", getEnv("YTDLP_PATH", "yt-dlp"), "Path to yt-dlp binary")
+	ffmpegPath := flag.String("ffmpeg", getEnv("FFMPEG_PATH", ""), "Path to ffmpeg binary")
 	flag.Parse()
 
-	ytdlp := &YtDlp{Path: *ytdlpPath}
+	ytdlp := &YtDlp{Path: *ytdlpPath, FFmpeg: *ffmpegPath}
+
+	// Cancelled on SIGINT/SIGTERM; every in-flight stream derives from this
+	// context and will tear its yt-dlp/ffmpeg processes down in response.
+	appCtx, stopApp := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stopApp()
 
 	mux := http.NewServeMux()
-	mux.HandleFunc("/stream", NewStreamHandler(ytdlp))
+	mux.HandleFunc("/stream", NewStreamHandlerWithContext(appCtx, ytdlp))
 	mux.HandleFunc("/health", HealthHandler)
 
 	server := &http.Server{
@@ -29,25 +40,32 @@ func main() {
 		WriteTimeout: 0, // No timeout for streaming responses
 	}
 
-	// Graceful shutdown
-	done := make(chan os.Signal, 1)
-	signal.Notify(done, os.Interrupt, syscall.SIGTERM)
-
+	serverErr := make(chan error, 1)
 	go func() {
 		log.Printf("Starting server on :%s", *port)
 		if err := server.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-			log.Fatalf("Server error: %v", err)
+			serverErr <- err
 		}
+		close(serverErr)
 	}()
 
-	<-done
-	log.Println("Shutting down...")
+	select {
+	case err := <-serverErr:
+		if err != nil {
+			log.Fatalf("Server error: %v", err)
+		}
+	case <-appCtx.Done():
+		log.Println("Shutting down...")
+	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	// Bounded graceful shutdown: in-flight handlers observe appCtx
+	// cancellation, kill and reap their processes, and return.
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
 	defer cancel()
 
-	if err := server.Shutdown(ctx); err != nil {
-		log.Fatalf("Shutdown error: %v", err)
+	if err := server.Shutdown(shutdownCtx); err != nil {
+		log.Printf("Graceful shutdown did not finish in time, forcing exit: %v", err)
+		_ = server.Close()
 	}
 
 	log.Println("Server stopped")

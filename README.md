@@ -74,6 +74,9 @@ go build -o yt-dlp-restream .
 
 # Custom yt-dlp path
 ./yt-dlp-restream -ytdlp /usr/local/bin/yt-dlp
+
+# Custom ffmpeg path
+./yt-dlp-restream -ffmpeg /usr/local/bin/ffmpeg
 ```
 
 ### Stream Audio
@@ -96,6 +99,27 @@ curl http://localhost:8080/health
 |------|---------------------|---------|-------------|
 | `-port` | `PORT` | `8080` | Server port |
 | `-ytdlp` | `YTDLP_PATH` | `yt-dlp` | Path to yt-dlp binary |
+| `-ffmpeg` | `FFMPEG_PATH` | `ffmpeg` | Path to ffmpeg binary |
+
+## Process lifecycle
+
+Each `/stream` request spawns one yt-dlp and one ffmpeg process connected by
+OS pipes. Their lifetime is strictly bound to the request:
+
+- **Normal completion**: both processes exit on their own and are reaped.
+- **Receiver disconnect / pause / network drop**: the request context is
+  cancelled; both processes are killed and reaped immediately.
+- **Upstream failure**: if a child exits non-zero before any response byte was
+  sent, the client receives `502 Bad Gateway` (never a successful empty
+  stream). If bytes were already streamed, the interruption is logged together
+  with the number of bytes written.
+- **Either process exits first**: the other is terminated so it cannot linger
+  holding bandwidth or file handles.
+- **Server shutdown** (`SIGINT`/`SIGTERM`): every in-flight stream is
+  cancelled and cleaned up. Graceful shutdown is bounded
+  (`shutdownTimeout`, 10s) and then force-closed, so shutdown never hangs.
+- Cleanup is idempotent and concurrency-safe: repeated or racing triggers run
+  the actual teardown exactly once.
 
 ## API Endpoints
 
