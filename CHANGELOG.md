@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- The canvas backend can repaint just a damaged rectangle: `EguiCanvas::paint_within`,
+  `Painter::paint_and_update_textures_within` and
+  `Painter::set_texture_within` take an optional pixel rect that constrains
+  both texture uploads and primitives. A texture delta outside it is not
+  uploaded, one crossing its edge uploads only the texels inside it, and
+  primitives are clipped to it or skipped when fully outside — so a software
+  renderer only touches the pixels that changed.
+
+### Fixed
+
+- The canvas backend restores the caller's clip rect and blend mode after a
+  damaged paint, including a frame whose primitives all fall outside the
+  damage: the caller's own clip is no longer cleared in that case.
+- A whole-texture delta that changes a texture's size now replaces the
+  allocation even when it lands outside the damaged area, so a following
+  partial update binds the new texture rather than the freed, smaller one.
+
 ## [0.13.0] - 2026-11-26
 
 ### Changed

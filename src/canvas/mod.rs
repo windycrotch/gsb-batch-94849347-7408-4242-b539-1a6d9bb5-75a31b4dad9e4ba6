@@ -130,14 +130,29 @@ impl<C> EguiCanvas<C> {
     /// Paint the results of the last call to [`Self::run`]. Clear the canvas (and
     /// draw your own content) beforehand; present it afterwards.
     pub fn paint<T: RenderTarget<Context = C>>(&mut self, canvas: &mut Canvas<T>) {
+        self.paint_within(canvas, None);
+    }
+
+    /// Like [`Self::paint`], but confined to `damage` (in physical pixels):
+    /// texture uploads and primitives are both cropped to it, so a software
+    /// renderer only touches the part of the frame that changed. The pixels
+    /// outside `damage` are left exactly as they were, including anything the
+    /// caller drew itself. The canvas's clip rect and blend mode are restored
+    /// to what they were on entry even when nothing falls inside the damage.
+    pub fn paint_within<T: RenderTarget<Context = C>>(
+        &mut self,
+        canvas: &mut Canvas<T>,
+        damage: Option<sdl2::rect::Rect>,
+    ) {
         let pixels_per_point = self.run_output.pixels_per_point;
         let (mut textures_delta, shapes) = self.run_output.take();
         let clipped_primitives = self.ctx.tessellate(shapes, pixels_per_point);
-        if let Err(e) = self.painter.paint_and_update_textures(
+        if let Err(e) = self.painter.paint_and_update_textures_within(
             canvas,
             pixels_per_point,
             &mut textures_delta,
             clipped_primitives,
+            damage,
         ) {
             log::error!("Failed to paint: {e}");
         }

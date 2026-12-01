@@ -83,13 +83,18 @@ pub struct Painter<C = WindowContext> {
     /// Reset to `None` at the start of each run because the caller draws to the
     /// same canvas between runs.
     last_clip: Option<Rect>,
-    /// The area this run may write, from [`Painter::paint_primitives_within`].
+    /// The area this run may write, from
+    /// [`Painter::paint_primitives_within`] or
+    /// [`Painter::paint_and_update_textures_within`].
     damage: Option<Rect>,
     /// Triangles waiting to be drawn, so a run of them is still one SDL call.
     index_scratch: Vec<u32>,
     /// Reused for the straight-alpha copy an upload needs; the atlas is uploaded
     /// whole whenever it grows, which is not the frame to be allocating in.
     pixel_scratch: Vec<u8>,
+    /// Reused for one clipped row of a damage-confined upload, so cropping an
+    /// upload doesn't allocate per texel row.
+    row_scratch: Vec<u8>,
     /// This renderer's texture size limit, for egui to lay its atlas out within.
     max_texture_side: Option<usize>,
     /// The format egui's textures are held in.
@@ -149,6 +154,7 @@ impl<C> Painter<C> {
             vertex_scratch: Vec::new(),
             index_scratch: Vec::new(),
             pixel_scratch: Vec::new(),
+            row_scratch: Vec::new(),
             last_clip: None,
             damage: None,
             max_texture_side,
@@ -192,14 +198,38 @@ impl<C> Painter<C> {
         textures_delta: &mut TexturesDelta,
         paint_jobs: Vec<ClippedPrimitive>,
     ) -> Result<(), String> {
+        self.paint_and_update_textures_within(
+            canvas,
+            pixels_per_point,
+            textures_delta,
+            paint_jobs,
+            None,
+        )
+    }
+
+    /// [`Self::paint_and_update_textures`] confined to `damage` (in pixels).
+    ///
+    /// The damage constrains both halves of the frame: a texture delta whose
+    /// texels all fall outside it is never uploaded, one crossing its edge only
+    /// uploads the texels inside it, and primitives are clipped to it as in
+    /// [`Self::paint_primitives_within`]. Deltas are still drained in full —
+    /// skipping their *upload* must not leave them "unhandled" for egui.
+    pub fn paint_and_update_textures_within<T: RenderTarget<Context = C>>(
+        &mut self,
+        canvas: &mut Canvas<T>,
+        pixels_per_point: f32,
+        textures_delta: &mut TexturesDelta,
+        paint_jobs: Vec<ClippedPrimitive>,
+        damage: Option<Rect>,
+    ) -> Result<(), String> {
         // egui 0.36 batches several deltas per texture; apply them in order.
         for (id, deltas) in textures_delta.set.drain() {
             for delta in deltas {
-                self.set_texture(id, &delta);
+                self.set_texture_within(id, &delta, damage);
             }
         }
 
-        self.paint_primitives(canvas, pixels_per_point, paint_jobs);
+        self.paint_primitives_within(canvas, pixels_per_point, paint_jobs, damage);
 
         for id in textures_delta.free.drain() {
             self.free_texture(&id);
@@ -231,7 +261,11 @@ impl<C> Painter<C> {
         damage: Option<Rect>,
     ) {
         // The caller may have drawn to the canvas (and changed its clip) since
-        // the last run, so don't assume any clip is still applied.
+        // the last run, so don't assume any clip is still applied. Save the
+        // caller's clip and blend mode to hand them back untouched on exit —
+        // the clip meshes set below must never leak into the caller's own
+        // drawing after this call.
+        let caller_clip = canvas.clip_rect();
         self.last_clip = None;
         self.damage = damage;
         // Untextured geometry and rectangle fills blend by the renderer's mode,
@@ -250,32 +284,172 @@ impl<C> Painter<C> {
                 }
             }
         }
-        // Clear the clip once, after all meshes, so content the caller draws
-        // after `paint()` isn't clipped to the last mesh's rect. Guard on
-        // `last_clip`: a frame that drew no meshes never set a clip, so leave
-        // the caller's own clip untouched.
+        // Restore the clip the caller entered with. A frame whose meshes all
+        // missed the damage never set one, so this is also what leaves the
+        // caller's own clip alone in that case.
         if self.last_clip.is_some() {
-            canvas.set_clip_rect(None);
+            canvas.set_clip_rect(caller_clip);
         }
         canvas.set_blend_mode(caller_blend);
     }
 
     pub fn set_texture(&mut self, id: egui::TextureId, delta: &ImageDelta) {
+        self.set_texture_within(id, delta, None);
+    }
+
+    /// [`Self::set_texture`] confined to `damage` (in canvas pixels, which are
+    /// 1:1 with texels — egui textures are never drawn scaled at upload time).
+    ///
+    /// A delta wholly outside the damage costs no upload at all. One crossing
+    /// the edge uploads only the texels inside it, row by row. A whole-texture
+    /// delta still has to (re)allocate when the size changed; the fresh texture
+    /// starts zeroed and only the damaged texels are written, which is correct
+    /// because nothing outside the damage may be read this frame.
+    pub fn set_texture_within(
+        &mut self,
+        id: egui::TextureId,
+        delta: &ImageDelta,
+        damage: Option<Rect>,
+    ) {
         let ImageData::Color(img) = &delta.image;
+        let w = img.width() as u32;
+        let h = img.height() as u32;
+        let pitch = (w as usize) * BYTES_PER_PIXEL;
+
+        // Where this delta lands in texture texel space: its position plus its
+        // own size, i.e. the whole texture for a delta without a position.
+        let (pos_x, pos_y) = delta
+            .pos
+            .map(|[x, y]| (x as i32, y as i32))
+            .unwrap_or((0, 0));
+        let affected = Rect::new(pos_x, pos_y, w, h);
+        // The texels the damage actually reaches. With no damage, the whole
+        // delta is in play; with one, its intersection is — and `None` then
+        // means the delta falls fully outside and nothing is uploaded.
+        let clipped = match damage {
+            None => Some(affected),
+            Some(d) => d.intersection(affected),
+        };
+        let Some(clip) = clipped else {
+            // Fully outside the damaged area: write nothing — the old pixels
+            // outside the damage stay untouched. A whole-texture delta still has
+            // to stand up a correctly-sized allocation (zeroed), so a later
+            // partial update finds it; same-size textures are simply retained.
+            if delta.pos.is_none() {
+                self.ensure_texture(id, w, h);
+            }
+            return;
+        };
+
+        // Stand the allocation up before any upload. A whole-texture delta
+        // replaces one whose size changed; a partial one normally finds the
+        // atlas texture an earlier whole delta made, and gets a covering one
+        // if it never did, so its upload is never dropped or mis-sized.
+        if delta.pos.is_none() {
+            self.ensure_texture(id, w, h);
+        } else if !self.textures.contains_key(&id) {
+            let tex = create_texture(
+                &self.texture_creator,
+                (pos_x as u32) + w,
+                (pos_y as u32) + h,
+                self.format,
+            );
+            self.textures.insert(id, tex);
+        }
+
+        // The whole delta lies inside the damage: upload it in one straight
+        // copy (or one sub-rect copy for a partial delta).
+        let fully_inside = clip == affected;
+        if fully_inside {
+            self.encode_pixels(&img.pixels);
+            if let Some(tex) = self.textures.get_mut(&id) {
+                let rect = if delta.pos.is_some() {
+                    Some(affected)
+                } else {
+                    None
+                };
+                tex.update(rect, &self.pixel_scratch, pitch).unwrap();
+            }
+            return;
+        }
+
+        // A partial upload the damage cuts into: only the intersecting rows and
+        // columns are encoded and written, texels outside the clip keep whatever
+        // the texture (or its zeroed fresh allocation) already held.
+        let [r_at, g_at, b_at, a_at] = self.channels;
+        // Texel range of the clip, relative to the delta's top-left.
+        let first_col = (clip.x - pos_x).max(0) as usize;
+        let last_col = first_col + clip.width() as usize;
+        let first_row = (clip.y - pos_y).max(0) as usize;
+        let last_row = first_row + clip.height() as usize;
+        let row_bytes = clip.width() as usize * BYTES_PER_PIXEL;
+        self.pixel_scratch.clear();
+        self.pixel_scratch
+            .reserve(row_bytes * clip.height() as usize);
+        for y in first_row..last_row {
+            self.row_scratch.clear();
+            self.row_scratch.reserve(row_bytes);
+            for x in first_col..last_col {
+                let pixel = img.pixels[y * w as usize + x];
+                if self.channels == [0, 1, 2, 3] {
+                    self.row_scratch
+                        .extend_from_slice(&pixel.to_srgba_unmultiplied());
+                } else {
+                    let [r, g, b, a] = pixel.to_srgba_unmultiplied();
+                    let mut texel = [0u8; BYTES_PER_PIXEL];
+                    texel[r_at] = r;
+                    texel[g_at] = g;
+                    texel[b_at] = b;
+                    texel[a_at] = a;
+                    self.row_scratch.extend_from_slice(&texel);
+                }
+            }
+            self.pixel_scratch.extend_from_slice(&self.row_scratch);
+        }
+        if let Some(tex) = self.textures.get_mut(&id) {
+            tex.update(clip, &self.pixel_scratch, row_bytes).unwrap();
+        }
+    }
+
+    /// Free `id`'s texture when a whole-texture delta brings a new size, so the
+    /// following `ensure_texture` rebuilds it. A same-size delta keeps the
+    /// allocation and the pixels a damaged upload is about to leave alone.
+    fn replace_texture_if_size_changed(&mut self, id: egui::TextureId, w: u32, h: u32) {
+        if let Some(tex) = self.textures.get(&id) {
+            let q = tex.query();
+            if q.width != w || q.height != h {
+                self.free_texture(&id);
+            }
+        }
+    }
+
+    /// Make sure a whole-texture-sized allocation exists for `id`, replacing one
+    /// whose size changed. A same-size texture is kept, along with the texels a
+    /// damage-confined upload is about to leave alone.
+    fn ensure_texture(&mut self, id: egui::TextureId, w: u32, h: u32) {
+        self.replace_texture_if_size_changed(id, w, h);
+        if !self.textures.contains_key(&id) {
+            let tex = create_texture(&self.texture_creator, w, h, self.format);
+            self.textures.insert(id, tex);
+        }
+    }
+
+    /// Encode egui's straight-alpha pixels into the renderer's channel order,
+    /// reusing the scratch buffer across uploads.
+    fn encode_pixels(&mut self, pixels: &[egui::Color32]) {
         // Straight alpha, to match the vertex colours: see `into_sdl_vertex`. The
         // font atlas arrives as premultiplied white coverage, and becomes white
         // with the coverage in alpha, which is what modulating a texture expects.
         self.pixel_scratch.clear();
-        self.pixel_scratch
-            .reserve(img.pixels.len() * BYTES_PER_PIXEL);
-        let [r_at, g_at, b_at, a_at] = self.channels;
+        self.pixel_scratch.reserve(pixels.len() * BYTES_PER_PIXEL);
         if self.channels == [0, 1, 2, 3] {
-            for pixel in img.pixels.iter() {
+            for pixel in pixels.iter() {
                 self.pixel_scratch
                     .extend_from_slice(&pixel.to_srgba_unmultiplied());
             }
         } else {
-            for pixel in img.pixels.iter() {
+            let [r_at, g_at, b_at, a_at] = self.channels;
+            for pixel in pixels.iter() {
                 let [r, g, b, a] = pixel.to_srgba_unmultiplied();
                 let mut texel = [0u8; BYTES_PER_PIXEL];
                 texel[r_at] = r;
@@ -285,26 +459,6 @@ impl<C> Painter<C> {
                 self.pixel_scratch.extend_from_slice(&texel);
             }
         }
-        let w = img.width() as u32;
-        let h = img.height() as u32;
-        let pitch = (w as usize) * BYTES_PER_PIXEL;
-
-        if delta.pos.is_none() {
-            if let Some(tex) = self.textures.get(&id) {
-                let q = tex.query();
-                if q.width != w || q.height != h {
-                    self.free_texture(&id);
-                }
-            }
-        }
-
-        let format = self.format;
-        let tex = self
-            .textures
-            .entry(id)
-            .or_insert_with(|| create_texture(&self.texture_creator, w, h, format));
-        let rect = delta.pos.map(|[x, y]| Rect::new(x as i32, y as i32, w, h));
-        tex.update(rect, &self.pixel_scratch, pitch).unwrap();
     }
 
     #[inline]
