@@ -318,12 +318,24 @@ for chunk := range multiChannelChunks { // chunk is [][]float64, one slice per c
     writeOutput(out)
 }
 
-// Drain every channel's tail (FlushMulti is an optional interface).
+// Drain every channel's tail exactly once (FlushMulti is an optional interface).
 if mf, ok := r.(resampling.MultiFlusher); ok {
     tail, _ := mf.FlushMulti()
     writeOutput(tail)
 }
 ```
+
+`FlushMulti` drains each channel once: a second call on the same stream returns
+one empty slice per channel rather than repeating the tail. It is also terminal
+for the stream — after it, `Process`, `ProcessMulti`, `ProcessInto` and the
+float32 process methods return `ErrStreamFlushed` rather than gluing a new
+stream onto the drained one. Call `Reset` before processing an unrelated stream
+on the same instance; a reset instance behaves exactly like a fresh one.
+
+`ProcessMulti` requires one slice per configured channel, all of the same
+length. A call that breaks this returns `ErrInvalidInput` before touching any
+channel, so a corrected retry produces the same output as if the bad call had
+never happened. All of the above holds identically with `EnableParallel` set.
 
 ## Quality Presets
 
@@ -466,7 +478,9 @@ type Resampler interface {
 
 // Optional interface for draining every channel of a multi-channel stream.
 // Flush() only drains channel 0, so after ProcessMulti use FlushMulti to
-// avoid dropping the delay-line tails of channels 1..N-1.
+// avoid dropping the delay-line tails of channels 1..N-1. FlushMulti is
+// terminal and drains each channel once: a second call returns empty slices,
+// and processing more input before Reset returns ErrStreamFlushed.
 type MultiFlusher interface {
     FlushMulti() ([][]float64, error)
 }

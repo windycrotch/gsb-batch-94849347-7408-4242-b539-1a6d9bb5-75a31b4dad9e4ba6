@@ -4,6 +4,7 @@
 package resampler
 
 import (
+	"errors"
 	"fmt"
 	"math"
 	"slices"
@@ -481,6 +482,13 @@ type alignmentStream struct {
 	flush  func() ([]float64, error)
 	reset  func()
 	create func() alignmentStream
+
+	// resetAfterFlush marks entry points where Flush is terminal for the
+	// stream and the instance rejects new input until Reset, as the
+	// multi-channel Resampler does after Flush/FlushMulti. Mono entry points
+	// keep the historical behaviour of accepting input after Flush and
+	// behaving like a fresh instance.
+	resetAfterFlush bool
 }
 
 func engine64Stream(inRate, outRate float64, q QualityPreset) func() alignmentStream {
@@ -490,7 +498,7 @@ func engine64Stream(inRate, outRate float64, q QualityPreset) func() alignmentSt
 		if err != nil {
 			panic(err)
 		}
-		return alignmentStream{"NewEngine", r.Process, r.Flush, r.Reset, create}
+		return alignmentStream{name: "NewEngine", feed: r.Process, flush: r.Flush, reset: r.Reset, create: create}
 	}
 	return create
 }
@@ -503,16 +511,17 @@ func engine32Stream(inRate, outRate float64, q QualityPreset) func() alignmentSt
 			panic(err)
 		}
 		return alignmentStream{
-			"NewEngineFloat32",
-			func(in []float64) ([]float64, error) {
+			name: "NewEngineFloat32",
+			feed: func(in []float64) ([]float64, error) {
 				o, err := r.Process(toFloat32(in))
 				return toFloat64(o), err
 			},
-			func() ([]float64, error) {
+			flush: func() ([]float64, error) {
 				o, err := r.Flush()
 				return toFloat64(o), err
 			},
-			r.Reset, create,
+			reset:  r.Reset,
+			create: create,
 		}
 	}
 	return create
@@ -525,7 +534,7 @@ func newMonoStream(inRate, outRate float64, q QualityPreset) func() alignmentStr
 		if err != nil {
 			panic(err)
 		}
-		return alignmentStream{"New/mono", r.Process, r.Flush, r.Reset, create}
+		return alignmentStream{name: "New/mono", feed: r.Process, flush: r.Flush, reset: r.Reset, create: create}
 	}
 	return create
 }
@@ -542,8 +551,8 @@ func newStereoStream(inRate, outRate float64, q QualityPreset) func() alignmentS
 			panic("New(config) resampler does not implement MultiFlusher")
 		}
 		return alignmentStream{
-			"New/stereo",
-			func(in []float64) ([]float64, error) {
+			name: "New/stereo",
+			feed: func(in []float64) ([]float64, error) {
 				o, err := r.ProcessMulti([][]float64{in, in})
 				if err != nil {
 					return nil, err
@@ -553,7 +562,7 @@ func newStereoStream(inRate, outRate float64, q QualityPreset) func() alignmentS
 				}
 				return o[1], nil
 			},
-			func() ([]float64, error) {
+			flush: func() ([]float64, error) {
 				o, err := mf.FlushMulti()
 				if err != nil {
 					return nil, err
@@ -563,7 +572,9 @@ func newStereoStream(inRate, outRate float64, q QualityPreset) func() alignmentS
 				}
 				return o[1], nil
 			},
-			r.Reset, create,
+			reset:           r.Reset,
+			create:          create,
+			resetAfterFlush: true,
 		}
 	}
 	return create
@@ -634,6 +645,15 @@ func TestAlignment_FlushResetTransitions(t *testing.T) {
 			s.run(t, a)
 			if tail, err := s.flush(); err != nil || len(tail) != 0 {
 				t.Errorf("%s: second Flush returned %d samples, err %v", name, len(tail), err)
+			}
+			if s.resetAfterFlush {
+				// Multi-channel streams are terminal after Flush/FlushMulti:
+				// continuing without Reset is an error, and Reset makes the
+				// next stream identical to a fresh instance.
+				if _, err := s.feed(bAligned[:100]); !errors.Is(err, ErrStreamFlushed) {
+					t.Errorf("%s: Process after Flush returned %v, want ErrStreamFlushed", name, err)
+				}
+				s.reset()
 			}
 			afterFlush := s.run(t, bAligned)
 			if !slices.Equal(afterFlush, fresh) {

@@ -149,6 +149,29 @@
 // for the duration of the stream. See examples/streaming for the complete,
 // runnable FIFO pattern.
 //
+// # Multi-Channel End-of-Stream
+//
+// A multi-channel stream processed through [Resampler.ProcessMulti] must be
+// drained with [MultiFlusher.FlushMulti], which returns every channel's true
+// tail. For any chunking, the per-channel concatenation of ProcessMulti output
+// and FlushMulti tail equals one-shot processing of the same input sample for
+// sample, with or without [Config.EnableParallel].
+//
+// FlushMulti is terminal and drains each channel once. A second FlushMulti on
+// the same stream returns one empty slice per channel; it never repeats the
+// tail. After FlushMulti, Process, ProcessMulti, ProcessInto and the float32
+// process methods return [ErrStreamFlushed] until [Resampler.Reset], so
+// starting an unrelated stream without resetting is an explicit error instead
+// of silently mixing two streams. Reset clears every channel's filter state,
+// delay lines and drained marker, so a reset instance matches a fresh one.
+//
+// ProcessMulti rejects a channel count that does not match the configuration
+// or per-channel lengths that differ, returning [ErrInvalidInput] before any
+// channel state advances; a corrected retry yields the same output as if the
+// rejected call had never happened. A single-channel instance keeps the
+// historical lifecycle where Flush is terminal but a subsequent Process starts
+// a clean stream.
+//
 // # Quality Presets
 //
 // The library provides several quality presets for common use cases:

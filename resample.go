@@ -21,7 +21,11 @@ type Resampler interface {
 	ProcessFloat32(input []float32) ([]float32, error)
 
 	// ProcessMulti processes multiple audio channels simultaneously.
-	// Each slice in the input represents one channel.
+	// Each slice in the input represents one channel; all channels must carry
+	// the same number of samples, and the slice count must match the
+	// configured channel count. A call that does not satisfy this returns an
+	// error without advancing any channel's state.
+	//
 	// Channels are processed independently but may share filter coefficients.
 	ProcessMulti(input [][]float64) ([][]float64, error)
 
@@ -29,6 +33,11 @@ type Resampler interface {
 	// Should be called when no more input will be provided.
 	// For multi-channel streams processed via ProcessMulti, use the
 	// MultiFlusher interface instead to drain every channel.
+	//
+	// Flush is end-of-stream only and terminal: a second Flush returns an
+	// empty slice. On a multi-channel instance it drains channel 0 and ends
+	// the stream, so later input returns ErrStreamFlushed until Reset;
+	// FlushMulti still returns the other channels' tails.
 	Flush() ([]float64, error)
 
 	// GetLatency returns the startup deficit in output samples: how many
@@ -38,7 +47,9 @@ type Resampler interface {
 	// can prime an output FIFO with this many samples of silence.
 	GetLatency() int
 
-	// Reset clears all internal state and buffers.
+	// Reset clears all internal state and buffers, including every channel's
+	// filter state, delay lines and drained marker. The instance then behaves
+	// like a freshly constructed one.
 	Reset()
 
 	// GetRatio returns the resampling ratio (output_rate / input_rate).
@@ -165,6 +176,18 @@ var (
 
 	// ErrNotSupported indicates the requested operation is not supported.
 	ErrNotSupported = errors.New("operation not supported")
+
+	// ErrStreamFlushed indicates input was supplied after the stream was
+	// drained by FlushMulti (or, for a multi-channel resampler, Flush).
+	// FlushMulti drains each channel and is terminal for the stream; call
+	// Reset before processing an unrelated stream on the same instance.
+	ErrStreamFlushed = errors.New("stream already flushed; call Reset before processing new input")
+
+	// ErrInvalidInput indicates the shape of the supplied input is invalid,
+	// such as a ProcessMulti call whose channel count or per-channel lengths
+	// do not match the configured layout. No channel state is advanced when
+	// this error is returned, so the caller can fix the input and retry.
+	ErrInvalidInput = errors.New("invalid input")
 )
 
 // Validate checks if the configuration is valid.
@@ -333,8 +356,14 @@ type Info struct {
 //	}
 type MultiFlusher interface {
 	// FlushMulti returns any remaining samples in internal buffers for
-	// every channel. Should be called instead of Flush when using
-	// ProcessMulti with multi-channel streams.
+	// every channel, one slice per channel. Should be called instead of
+	// Flush when using ProcessMulti with multi-channel streams.
+	//
+	// FlushMulti is terminal for the stream: it drains each channel once,
+	// and a second call on the same stream returns one empty slice per
+	// channel rather than repeating the tail. After FlushMulti every input
+	// entry point (Process, ProcessMulti, ProcessInto and the float32
+	// process methods) returns ErrStreamFlushed until Reset.
 	FlushMulti() ([][]float64, error)
 }
 

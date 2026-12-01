@@ -7,7 +7,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Multi-channel end-of-stream is now predictable. `FlushMulti` returns each
+  channel's true tail exactly once: a second call on the same stream returns
+  one empty slice per channel instead of repeating the tail, matching the mono
+  `Flush` contract. `ProcessMulti` output plus `FlushMulti` tail, concatenated
+  per channel, is bit-identical to one-shot processing for any chunking, with
+  or without `EnableParallel`.
+- New exported errors `ErrStreamFlushed` and `ErrInvalidInput`. After
+  `Flush`/`FlushMulti` on a multi-channel instance, further input is refused
+  with `ErrStreamFlushed` until `Reset` instead of being silently appended to
+  the drained stream. `ProcessMulti` rejects a channel count that does not
+  match the configuration or per-channel lengths that differ with
+  `ErrInvalidInput` before advancing any channel state, so a corrected retry
+  reproduces a never-failed run. A single-channel instance keeps its existing
+  Process-after-Flush lifecycle. Tests in `flush_multi_lifecycle_test.go`
+  cover chunk-size equivalence, repeated draining, input after draining,
+  reuse after `Reset`, parallel-versus-serial parity and malformed-input
+  rejection.
+
 ### Fixed
+
+- `Reset` on the multi-stage `New(config)` resampler now clears each channel's
+  drained marker alongside its filter state and delay lines, so a reset
+  instance accepts input and drains a real tail again.
 
 - `New` no longer drops the rate change for conversions within 0.1% of 1:1 or
   of a power-of-two ratio at the Low, Medium, High and VeryHigh presets (for

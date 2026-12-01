@@ -22,6 +22,21 @@ type constantRateResampler struct {
 	// Per-channel state
 	channels []*channelResampler
 
+	// streamEnded records that Flush (or FlushMulti) ended a multi-channel
+	// stream that had received input. While it is set, every input entry
+	// point returns ErrStreamFlushed so a caller starting an unrelated stream
+	// without Reset gets an explicit error instead of the drained stream's
+	// leftover state glued onto the new audio. Only multi-channel instances
+	// consult it: mono instances keep their historical Process-after-Flush
+	// lifecycle, and a Flush on a never-fed instance is a no-op that leaves
+	// the instance usable (nothing was drained).
+	streamEnded bool
+
+	// started records that some input has been processed since construction
+	// or the last Reset. It distinguishes a drain that really ended a stream
+	// from a Flush called on a fresh instance.
+	started bool
+
 	// Grow-only float64 scratch buffers reused by ProcessFloat32Into to convert
 	// float32 input/output without allocating on every call. The engine's
 	// growStableLen/appendStable helpers live in internal/engine and are not
@@ -34,6 +49,15 @@ type constantRateResampler struct {
 type channelResampler struct {
 	stages  []Stage
 	buffers []*RingBuffer
+
+	// drained records that this channel's tail was already returned by
+	// FlushMulti (or Flush) in a multi-channel instance. A drained stream
+	// accepts no more input until Reset, so a caller that forgets to Reset
+	// gets an explicit ErrStreamFlushed instead of a second stream silently
+	// glued onto the first one's leftover state. The marker is not used for
+	// mono instances, which keep their historical Process-after-Flush
+	// behaviour (the stages' own Flush resets them to a fresh stream).
+	drained bool
 
 	// Pre-allocated scratch buffer reused by ReadInto to avoid allocations.
 	readScratch []float64
@@ -90,8 +114,14 @@ func (r *constantRateResampler) Process(input []float64) ([]float64, error) {
 	if len(r.channels) == 0 {
 		return nil, fmt.Errorf("no channels initialized")
 	}
+	if err := r.checkDrained(); err != nil {
+		return nil, err
+	}
 
 	// Use first channel for mono processing
+	if len(input) > 0 {
+		r.started = true
+	}
 	return r.processChannel(0, input)
 }
 
@@ -108,8 +138,42 @@ func (r *constantRateResampler) ProcessInto(input, output []float64) (int, error
 	if len(output) < r.EstimateOutput(len(input)) {
 		return 0, ErrBufferTooSmall
 	}
+	if err := r.checkDrained(); err != nil {
+		return 0, err
+	}
+	if len(input) > 0 {
+		r.started = true
+	}
 
 	return r.processChannelInto(0, input, output)
+}
+
+// checkDrained rejects input once a multi-channel stream has ended via Flush
+// or FlushMulti. It applies to multi-channel instances only: a single-channel
+// instance keeps the historical behaviour where Flush is terminal at the stage
+// level but Process afterwards starts a clean stream.
+func (r *constantRateResampler) checkDrained() error {
+	if r.multiChannel() && r.streamEnded {
+		return ErrStreamFlushed
+	}
+	return nil
+}
+
+// endStream marks a drained multi-channel stream as ended, so further input
+// is refused until Reset. A drain on an instance that never received input
+// (both Flush and FlushMulti on a fresh resampler return empty results) ends
+// nothing: there is no stream to protect.
+func (r *constantRateResampler) endStream() {
+	if r.multiChannel() && r.started {
+		r.streamEnded = true
+	}
+}
+
+// multiChannel reports whether this instance holds more than one channel.
+// The drained-stream guard applies to multi-channel streams only, keeping
+// the historical mono Flush/Process lifecycle intact.
+func (r *constantRateResampler) multiChannel() bool {
+	return len(r.channels) > 1
 }
 
 // EstimateOutput returns the maximum number of output samples that
@@ -127,6 +191,12 @@ func (r *constantRateResampler) EstimateOutput(inputLen int) int {
 // Native float32 processing would require duplicating the engine with
 // generic types, which is a trade-off between code complexity and performance.
 func (r *constantRateResampler) ProcessFloat32(input []float32) ([]float32, error) {
+	if len(r.channels) > 0 {
+		if err := r.checkDrained(); err != nil {
+			return nil, err
+		}
+	}
+
 	// Convert to float64 for high-precision internal processing
 	input64 := make([]float64, len(input))
 	for i, v := range input {
@@ -167,6 +237,12 @@ func (r *constantRateResampler) ProcessFloat32Into(input, output []float32) (int
 	if len(output) < required {
 		return 0, ErrBufferTooSmall // checked before any state is advanced
 	}
+	if err := r.checkDrained(); err != nil {
+		return 0, err
+	}
+	if len(input) > 0 {
+		r.started = true
+	}
 
 	// Grow-only float32 -> float64 input scratch.
 	if cap(r.f32in) < len(input) {
@@ -202,9 +278,27 @@ func (r *constantRateResampler) ProcessFloat32Into(input, output []float32) (int
 // ProcessMulti processes multiple audio channels.
 // When EnableParallel is true in config, channels are processed concurrently.
 // Otherwise, channels are processed sequentially.
+//
+// The input shape is validated before any channel state is touched: the
+// number of slices must equal the configured channel count and every channel
+// must carry the same number of samples. A rejected call leaves the instance
+// exactly as it was, so the caller can correct the input and retry, getting
+// the same result as if the bad call had never happened.
 func (r *constantRateResampler) ProcessMulti(input [][]float64) ([][]float64, error) {
 	if len(input) != r.config.Channels {
-		return nil, fmt.Errorf("expected %d channels, got %d", r.config.Channels, len(input))
+		return nil, fmt.Errorf("%w: expected %d channels, got %d", ErrInvalidInput, r.config.Channels, len(input))
+	}
+	if err := validateChannelLengths(input); err != nil {
+		return nil, err
+	}
+	if err := r.checkDrained(); err != nil {
+		return nil, err
+	}
+	for _, c := range input {
+		if len(c) > 0 {
+			r.started = true
+			break
+		}
 	}
 
 	output := make([][]float64, len(input))
@@ -260,6 +354,13 @@ func (r *constantRateResampler) processChannel(channel int, input []float64) ([]
 
 	ch := r.channels[channel]
 
+	// New input starts a fresh segment on this channel: the previous Flush
+	// drained and terminal state no longer applies, so a Flush after this
+	// call (and no further input in between) drains this segment's tail.
+	// This per-channel flag is written under the caller's serialization (on
+	// the parallel path each goroutine owns exactly one channel).
+	ch.drained = false
+
 	// Add input to first buffer
 	ch.buffers[0].Write(input)
 
@@ -304,6 +405,10 @@ func (r *constantRateResampler) processChannelInto(channel int, input, dst []flo
 
 	ch := r.channels[channel]
 
+	// New input starts a fresh segment on this channel (see processChannel):
+	// the previous Flush's terminal marker no longer applies.
+	ch.drained = false
+
 	ch.buffers[0].Write(input)
 
 	for i, stage := range ch.stages {
@@ -347,18 +452,40 @@ func (r *constantRateResampler) processChannelInto(channel int, input, dst []flo
 
 // Flush drains channel 0's pipeline. For multi-channel streams processed
 // via ProcessMulti, use FlushMulti to drain every channel.
+//
+// Flush is terminal for channel 0: a second Flush returns an empty slice.
+// On a multi-channel instance it also ends the multi-channel stream, so a
+// later ProcessMulti returns ErrStreamFlushed rather than continuing with
+// channel 0 already drained by a different call. Channels 1..N-1 are left
+// untouched, so a following FlushMulti still returns their tails. Reset
+// re-arms the instance.
 func (r *constantRateResampler) Flush() ([]float64, error) {
 	if len(r.channels) == 0 {
 		return []float64{}, nil
 	}
-	return r.flushChannel(0, r.channels[0])
+	out, err := r.flushChannel(0, r.channels[0])
+	if err != nil {
+		return nil, err
+	}
+	r.endStream()
+	return out, nil
 }
 
 // flushChannel drains one channel's multi-stage pipeline. Stages are flushed
 // front-to-back: pending input (including the previous stage's flushed tail)
 // is processed through the stage before flushing its delay line, so the tail
 // propagates all the way to the final buffer (issue #37).
+//
+// flushChannel is idempotent per stream: once a channel has been drained, a
+// second call returns nothing instead of re-emitting the tail. Each stage's
+// Flush already returns to its fresh state, so without this guard a second
+// drain would push fresh padding through the stages and hand the caller a
+// phantom burst of zeros.
 func (r *constantRateResampler) flushChannel(chIdx int, ch *channelResampler) ([]float64, error) {
+	if ch.drained {
+		return []float64{}, nil
+	}
+
 	for i, stage := range ch.stages {
 		inputBuffer := ch.buffers[i]
 		outputBuffer := ch.buffers[i+1]
@@ -382,12 +509,22 @@ func (r *constantRateResampler) flushChannel(chIdx int, ch *channelResampler) ([
 		}
 	}
 
+	ch.drained = true
+
 	finalBuffer := ch.buffers[len(ch.buffers)-1]
 	return finalBuffer.ReadAll(), nil
 }
 
 // FlushMulti flushes every channel's pipeline independently, returning one
-// slice per channel.
+// slice per channel. It is the multi-channel counterpart of Flush and the
+// way to drain a ProcessMulti stream without dropping channels 1..N-1.
+//
+// FlushMulti drains each channel exactly once. Calling it again on the same
+// stream returns one empty slice per channel; it never repeats the tail.
+// After FlushMulti the instance is terminal until Reset: Process,
+// ProcessMulti, ProcessInto and ProcessFloat32* return ErrStreamFlushed, so a
+// caller that starts an unrelated stream without resetting gets an explicit
+// error instead of the old tail mixed into the new audio.
 func (r *constantRateResampler) FlushMulti() ([][]float64, error) {
 	if len(r.channels) == 0 {
 		return [][]float64{}, nil
@@ -401,7 +538,26 @@ func (r *constantRateResampler) FlushMulti() ([][]float64, error) {
 		}
 		output[chIdx] = flushed
 	}
+	r.endStream()
 	return output, nil
+}
+
+// validateChannelLengths rejects a multi-channel input whose channels carry
+// different sample counts. Equal lengths are required for the per-channel
+// outputs to line up in time; accepting ragged input would silently desync the
+// channels. Nothing has been written to any pipeline when this runs.
+func validateChannelLengths(input [][]float64) error {
+	if len(input) == 0 {
+		return nil
+	}
+	n := len(input[0])
+	for ch := 1; ch < len(input); ch++ {
+		if len(input[ch]) != n {
+			return fmt.Errorf("%w: channel 0 has %d samples, channel %d has %d",
+				ErrInvalidInput, n, ch, len(input[ch]))
+		}
+	}
+	return nil
 }
 
 // startupDeficitStage is the accounting contract stages provide for accurate
@@ -443,6 +599,11 @@ func (r *constantRateResampler) GetLatency() int {
 }
 
 // Reset clears all internal state.
+//
+// Every channel's stage state, delay lines and per-channel drained marker are
+// cleared, and the instance-wide stream-ended marker is cleared, so the
+// instance behaves exactly like a freshly constructed one: the same input
+// produces the same output, and Flush/FlushMulti are available again.
 func (r *constantRateResampler) Reset() {
 	// No locking: doc.go documents that calls on a single instance must be
 	// serialized by the caller (standard for stateful streaming DSP), so a mutex
@@ -457,7 +618,13 @@ func (r *constantRateResampler) Reset() {
 		for _, buffer := range ch.buffers {
 			buffer.Clear()
 		}
+
+		// Re-arm the channel for a new stream so Flush/FlushMulti drain a real
+		// tail again after a previous drain.
+		ch.drained = false
 	}
+	r.streamEnded = false
+	r.started = false
 }
 
 // GetRatio returns the resampling ratio.
