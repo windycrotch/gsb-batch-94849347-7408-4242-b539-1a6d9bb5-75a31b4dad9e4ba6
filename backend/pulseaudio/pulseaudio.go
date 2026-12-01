@@ -90,6 +90,18 @@ func (pa *PulseAudioBackend) Start() error {
 
 func (pa *PulseAudioBackend) Reconnect() error {
 	pa.closeConnections()
+	// A lost connection means the server went away: its modules are gone and
+	// the new instance reuses their indexes, so the ledger's records could now
+	// match modules someone else loaded. Forget them before start restores
+	// the intents. pa.server is only set once a start succeeded: a backend
+	// that never connected keeps its records, the server may not have
+	// restarted.
+	pa.mu.Lock()
+	restarted := pa.server != nil
+	pa.mu.Unlock()
+	if restarted && pa.processing != nil {
+		pa.processing.serverRestarted()
+	}
 	return pa.start()
 }
 

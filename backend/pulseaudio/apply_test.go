@@ -16,13 +16,15 @@ import (
 // fakeServer keeps a module list and the sinks remap modules add, and records
 // every call made to it.
 type fakeServer struct {
-	mods     []*proto.GetModuleInfoReply
-	sinks    []string
-	def      string
-	next     uint32
-	failLoad map[string]error
-	failList error
-	calls    []string
+	mods        []*proto.GetModuleInfoReply
+	sinks       []string
+	def         string
+	next        uint32
+	failLoad    map[string]error
+	failList    error
+	failUnload  bool
+	failDefault bool
+	calls       []string
 }
 
 func newFakeServer(def string, mods ...*proto.GetModuleInfoReply) *fakeServer {
@@ -58,6 +60,9 @@ func (f *fakeServer) restart() {
 
 func (f *fakeServer) unloadModule(index uint32) error {
 	f.calls = append(f.calls, fmt.Sprintf("unload %d", index))
+	if f.failUnload {
+		return errors.New("unload failed")
+	}
 	i := slices.IndexFunc(f.mods, func(m *proto.GetModuleInfoReply) bool { return m.ModuleIndex == index })
 	if i < 0 {
 		return errors.New("no such module")
@@ -80,6 +85,9 @@ func (f *fakeServer) removeSink(name string) {
 
 func (f *fakeServer) setDefaultSink(name string) error {
 	f.calls = append(f.calls, "default "+name)
+	if f.failDefault {
+		return errors.New("no such entity")
+	}
 	if !slices.Contains(f.sinks, name) {
 		return errors.New("no such entity")
 	}
@@ -281,14 +289,17 @@ func TestReconcile_OdioRestartKeepsTheLastState(t *testing.T) {
 	p := newTestProcessing(t, srv, false, true)
 	reconcile(t, p, ServerPulse)
 	srv.mods = slices.DeleteFunc(srv.mods, func(m *proto.GetModuleInfoReply) bool { return m.ModuleName == tcpModule })
+	srv.calls = nil
+
+	// the external unload turns the feature off, its remaining module goes too
 	p.refresh()
+	assertCalls(t, srv, "unload 102")
 	srv.calls = nil
 
 	p = reopen(p, p.cfg)
 	reconcile(t, p, ServerPulse)
 
-	// zeroconf, left by the external unload, goes with the feature off
-	assertCalls(t, srv, "unload 102")
+	assertCalls(t, srv)
 	assertStatus(t, p, featureNetworkSink, disabled)
 }
 
@@ -565,9 +576,16 @@ func TestSet_Errors(t *testing.T) {
 			t.Error("set succeeded, want the listing error")
 		}
 		assertCalls(t, srv)
-		if p.ledger.features[featureMono].Loaded {
-			t.Error("mono wanted after a failed set")
+		// the last intent is remembered even when applying it fails
+		if !p.ledger.features[featureMono].Loaded {
+			t.Error("mono not wanted after a failed set, want the intent kept")
 		}
+
+		// and applied by the next reconcile
+		srv.failList = nil
+		reconcile(t, p, ServerPulse)
+		assertCalls(t, srv, "load "+remapModule+" "+monoArgs, "default mono")
+		assertStatus(t, p, featureMono, active)
 	})
 }
 
