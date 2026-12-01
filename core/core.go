@@ -74,40 +74,58 @@ func SettingsSet(kickDups bool, name string, deleteOnLeave bool, sqlFeat bool, r
 //   SERVER PAUSE AND RESUME   ///////////////////////////////////////////////////////////////////////
 //////////////////////////////////////////////////////////////////////////////////////////////////////
 
+// Freeze is only for internal Gopher Game Server mechanics. It flips the paused flag so no new
+// logins are accepted, but does not touch online Users or their Rooms. This allows the server to
+// take a consistent room snapshot before disconnecting anyone during shut-down.
+func Freeze() {
+	serverPaused = true
+}
+
+// Paused is only for internal Gopher Game Server mechanics. Returns true if the server is frozen
+// or paused (i.e. not accepting logins).
+func Paused() bool {
+	return serverPaused
+}
+
 // Pause is only for internal Gopher Game Server mechanics.
 func Pause() {
 	if !serverPaused {
 		serverPaused = true
-
-		//
-		clientResp := helpers.MakeClientResponse(helpers.ClientActionLogout, nil, helpers.NoError())
-		usersMux.Lock()
-		for _, user := range users {
-			user.mux.Lock()
-			for connID, conn := range user.conns {
-				//REMOVE CONNECTION FROM THEIR ROOM
-				currRoom := conn.room
-				if currRoom != nil && currRoom.Name() != "" {
-					user.mux.Unlock()
-					currRoom.RemoveUser(user, connID)
-					user.mux.Lock()
-				}
-
-				//LOG CONNECTION OUT
-				conn.clientMux.Lock()
-				if *(conn.user) != nil {
-					*(conn.user) = nil
-				}
-				conn.clientMux.Unlock()
-
-				//SEND LOG OUT MESSAGE
-				conn.socket.WriteJSON(clientResp)
-			}
-			user.mux.Unlock()
-		}
-		users = make(map[string]*User)
-		usersMux.Unlock()
 	}
+
+	// If called more than once, the users map is already empty and there is nothing left to kick.
+	if len(users) == 0 {
+		return
+	}
+
+	//
+	clientResp := helpers.MakeClientResponse(helpers.ClientActionLogout, nil, helpers.NoError())
+	usersMux.Lock()
+	for _, user := range users {
+		user.mux.Lock()
+		for connID, conn := range user.conns {
+			//REMOVE CONNECTION FROM THEIR ROOM
+			currRoom := conn.room
+			if currRoom != nil && currRoom.Name() != "" {
+				user.mux.Unlock()
+				currRoom.RemoveUser(user, connID)
+				user.mux.Lock()
+			}
+
+			//LOG CONNECTION OUT
+			conn.clientMux.Lock()
+			if *(conn.user) != nil {
+				*(conn.user) = nil
+			}
+			conn.clientMux.Unlock()
+
+			//SEND LOG OUT MESSAGE
+			conn.socket.WriteJSON(clientResp)
+		}
+		user.mux.Unlock()
+	}
+	users = make(map[string]*User)
+	usersMux.Unlock()
 }
 
 // Resume is only for internal Gopher Game Server mechanics.
@@ -115,6 +133,21 @@ func Resume() {
 	if serverPaused {
 		serverPaused = false
 	}
+}
+
+// ResetState is a test helper that clears all in-memory Rooms, Users and lifecycle flags so the
+// server package can be started again inside the same process. It is not meant for production use.
+func ResetState() {
+	roomsMux.Lock()
+	rooms = make(map[string]*Room)
+	roomsMux.Unlock()
+
+	usersMux.Lock()
+	users = make(map[string]*User)
+	usersMux.Unlock()
+
+	serverStarted = false
+	serverPaused = false
 }
 
 ///////////////////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -127,13 +160,21 @@ func GetRoomsState() map[string]RoomRecoveryState {
 	roomsMux.Lock()
 	for _, room := range rooms {
 		room.mux.Lock()
+		// Take defensive copies so the snapshot can be marshalled even if the live room keeps
+		// mutating after the freeze.
+		invites := make([]string, len(room.inviteList))
+		copy(invites, room.inviteList)
+		vars := make(map[string]interface{}, len(room.vars))
+		for k, v := range room.vars {
+			vars[k] = v
+		}
 		state[room.name] = RoomRecoveryState{
 			T: room.rType,
 			P: room.private,
 			O: room.owner,
 			M: room.maxUsers,
-			I: room.inviteList,
-			V: room.vars,
+			I: invites,
+			V: vars,
 		}
 		room.mux.Unlock()
 	}

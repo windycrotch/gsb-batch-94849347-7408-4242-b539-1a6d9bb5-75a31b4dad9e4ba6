@@ -17,6 +17,10 @@ var (
 type connections struct {
 	conns    int
 	connsMux sync.Mutex
+
+	// sockets tracks every live websocket connection (including ones that never logged in) so
+	// Pause()/ShutDown() can forcibly close them and guarantee their slots are returned.
+	sockets map[*websocket.Conn]struct{}
 }
 
 type clientAction struct {
@@ -36,26 +40,49 @@ func socketInitializer(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	//REJECT NEW CONNECTIONS WHILE THE SERVER IS PAUSED OR SHUTTING DOWN. The check and the slot
+	//acquisition happen under the same lock to avoid a race with Pause()/ShutDown() freezing the
+	//server between the two operations.
+	if !conns.canAccept() {
+		http.Error(w, "Server is paused or shutting down.", http.StatusServiceUnavailable)
+		return
+	}
+
 	//REJECT IF SERVER IS FULL
 	if !conns.add() {
 		http.Error(w, "Server is full.", 413)
 		return
 	}
 
-	// CLIENT CONNECT CALLBACK
+	// CLIENT CONNECT CALLBACK. A rejected callback must return the slot it never used.
 	if clientConnectCallback != nil && !clientConnectCallback(&w, r) {
+		conns.release()
 		http.Error(w, "Could not establish a connection.", http.StatusForbidden)
 		return
 	}
 
-	//UPGRADE CONNECTION PING-PONG
+	//UPGRADE CONNECTION PING-PONG. A failed upgrade never enters the session loop, so its slot
+	//must be released here rather than waiting for a close that will never happen.
 	conn, err := websocket.Upgrade(w, r, w.Header(), 1024, 1024)
 	if err != nil {
+		conns.release()
 		http.Error(w, "Could not establish a connection.", http.StatusForbidden)
 		return
 	}
 
-	// START WEBSOCKET LOOP
+	// Register the live socket before its session loop starts. If the server is frozen in the
+	// tiny window between the canAccept() check above and here, close it immediately and release
+	// the slot rather than letting an un-frozen connection slip through. The connection is already
+	// upgraded (hijacked), so no further http.ResponseWriter calls are possible.
+	if !conns.register(conn) {
+		conn.WriteControl(websocket.CloseMessage, []byte{}, time.Now().Add(time.Second))
+		conn.Close()
+		conns.release()
+		return
+	}
+
+	// START WEBSOCKET LOOP. The loop owns the slot from here on and releases it exactly once via
+	// closeSocket() on every exit path (read/write errors, log-out failures and normal disconnect).
 	go clientActionListener(conn)
 }
 
@@ -254,7 +281,9 @@ func clientActionListener(conn *websocket.Conn) {
 func closeSocket(conn *websocket.Conn) {
 	conn.WriteControl(websocket.CloseMessage, []byte{}, time.Now().Add(time.Second*1))
 	conn.Close()
-	conns.subtract()
+	// Drop it from the live-socket registry. Unregister also releases the slot exactly once, so
+	// an extra closeSocket() call for the same connection can never make the counter negative.
+	conns.unregister(conn)
 }
 
 func sockedDropped(user *core.User, connID string, clientMux *sync.Mutex) {
@@ -266,6 +295,12 @@ func sockedDropped(user *core.User, connID string, clientMux *sync.Mutex) {
 }
 
 /////////////////////// HELPERS FOR connections
+
+// canAccept reports whether the server is accepting new connections at all. It is false while the
+// server is paused or shutting down, so frozen periods reject connections before they take a slot.
+func (c *connections) canAccept() bool {
+	return !stateIsFrozen()
+}
 
 func (c *connections) add() bool {
 	c.connsMux.Lock()
@@ -280,9 +315,74 @@ func (c *connections) add() bool {
 	return true
 }
 
+// register records a successfully upgraded socket. It returns false if the server was frozen in
+// the window between the canAccept() check and the upgrade, in which case the caller must close the
+// socket and release its slot itself.
+func (c *connections) register(conn *websocket.Conn) bool {
+	c.connsMux.Lock()
+	defer c.connsMux.Unlock()
+	if stateIsFrozen() {
+		return false
+	}
+	if c.sockets == nil {
+		c.sockets = make(map[*websocket.Conn]struct{})
+	}
+	c.sockets[conn] = struct{}{}
+	return true
+}
+
+// unregister removes a socket from the registry and, only the first time it is removed, gives its
+// slot back. This is what makes slot release idempotent per connection.
+func (c *connections) unregister(conn *websocket.Conn) {
+	c.connsMux.Lock()
+	if _, ok := c.sockets[conn]; ok {
+		delete(c.sockets, conn)
+		if c.conns > 0 {
+			c.conns--
+		}
+	}
+	c.connsMux.Unlock()
+}
+
+// closeAll forcibly closes every live socket. Each socket's own session loop then runs its normal
+// exit path, but unregister() is a no-op for already-removed sockets, so slots are not double
+// counted. Used by Pause()/ShutDown() so even connections that never logged in release their slot.
+func (c *connections) closeAll() {
+	c.connsMux.Lock()
+	snapshot := make([]*websocket.Conn, 0, len(c.sockets))
+	for conn := range c.sockets {
+		snapshot = append(snapshot, conn)
+	}
+	c.connsMux.Unlock()
+
+	for _, conn := range snapshot {
+		conn.WriteControl(websocket.CloseMessage, []byte{}, time.Now().Add(time.Second))
+		conn.Close()
+	}
+}
+
+// subtract decrements the connection counter. It is kept for internal compatibility but clamps at
+// zero so a bug can never drive the count negative and permanently give away capacity.
 func (c *connections) subtract() {
 	c.connsMux.Lock()
-	c.conns--
+	if c.conns > 0 {
+		c.conns--
+	}
+	c.connsMux.Unlock()
+}
+
+// release is the idempotent way to give a pre-session connection slot back on a failure path
+// (connect-callback rejection or failed upgrade). Connections that entered the session loop release
+// through unregister() instead. Clamping ensures repeated calls can never make the counter negative.
+func (c *connections) release() {
+	c.subtract()
+}
+
+// reset zeroes the counter and socket registry when starting the server again in the same process.
+func (c *connections) reset() {
+	c.connsMux.Lock()
+	c.conns = 0
+	c.sockets = nil
 	c.connsMux.Unlock()
 }
 

@@ -75,17 +75,16 @@ const (
 //
 // (*)Callback function format:
 //
-//     func yourFunction(actionData interface{}, client *Client) {
-//         //...
+//	func yourFunction(actionData interface{}, client *Client) {
+//	    //...
 //
-//         // optional client response
-//         client.Respond("example", nil);
-//     }
+//	    // optional client response
+//	    client.Respond("example", nil);
+//	}
 //
 // - actionData: The data the client sent along with the action
 //
 // - client: A `Client` object representing the client that sent the action
-//
 //
 // Note: This function can only be called BEFORE starting the server.
 func New(actionType string, dataType int, callback func(interface{}, *Client)) error {
@@ -133,7 +132,6 @@ func HandleCustomClientAction(action string, data interface{}, user *core.User, 
 	}
 }
 
-//
 func typesMatch(data interface{}, theType int) bool {
 	switch data.(type) {
 	case bool:
@@ -273,4 +271,11 @@ func Resume() {
 	if serverPaused {
 		serverPaused = false
 	}
+}
+
+// ResetState is a test helper that clears the package's lifecycle flags so the server can be
+// started again inside the same process. It is not meant for production use.
+func ResetState() {
+	serverStarted = false
+	serverPaused = false
 }

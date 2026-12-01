@@ -7,14 +7,18 @@ package gopher
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"github.com/hewiefreeman/GopherGameServer/actions"
 	"github.com/hewiefreeman/GopherGameServer/core"
 	"github.com/hewiefreeman/GopherGameServer/database"
-	"io/ioutil"
 	"net/http"
 	"os"
+	"path/filepath"
+	"sort"
 	"strconv"
+	"strings"
+	"sync"
 	"time"
 )
 
@@ -69,15 +73,47 @@ type serverRestore struct {
 	R map[string]core.RoomRecoveryState
 }
 
+// RecoveryResult is the outcome of attempting to recover rooms from the recovery folder on start-up.
+type RecoveryResult struct {
+	// Recovered is the number of rooms successfully restored.
+	Recovered int
+	// Candidate is the file name of the newest valid snapshot that was used, or empty when no
+	// usable snapshot was found.
+	Candidate string
+	// Reason explains why no rooms were recovered when Recovered is 0. It is empty when rooms
+	// were recovered, or set to one of RecoveryReason*.
+	Reason string
+	// Errors holds every non-fatal problem encountered while looking for or parsing snapshots
+	// and restoring individual rooms.
+	Errors []error
+}
+
+// Explicit recovery outcomes reported in RecoveryResult.Reason.
+const (
+	RecoveryReasonOK            = ""
+	RecoveryReasonReadDirFailed = "could not read recovery directory"
+	RecoveryReasonNoCandidates  = "no recovery snapshots found"
+	RecoveryReasonAllInvalid    = "no valid recovery snapshot could be parsed"
+	RecoveryReasonEmptySnapshot = "recovery snapshot contained no rooms"
+)
+
 var (
-	httpServer *http.Server
+	httpServer   *http.Server
+	httpServerMu sync.Mutex
 
 	settings *ServerSettings
 
+	// stateMu guards serverStarted, serverPaused and serverStopping. These flags are read from
+	// HTTP handler goroutines (socketInitializer) while Start/Pause/Resume/ShutDown mutate them,
+	// so every access must go through the state* helpers below.
+	stateMu        sync.Mutex
 	serverStarted  bool       = false
 	serverPaused   bool       = false
 	serverStopping bool       = false
-	serverEndChan  chan error = make(chan error)
+	serverEndChan  chan error = make(chan error, 1)
+	// serverDoneChan is closed when a Start() invocation fully returns. ShutDown() waits on it so
+	// callers (and tests) know the previous server goroutine has exited before starting another.
+	serverDoneChan chan struct{} = make(chan struct{})
 
 	startCallback         func()
 	pauseCallback         func()
@@ -88,6 +124,69 @@ var (
 	//SERVER VERSION NUMBER
 	version string = "1.0-BETA.2"
 )
+
+// stateIsRunning reports whether the server has started and is not paused/stopping.
+func stateIsRunning() bool {
+	stateMu.Lock()
+	running := serverStarted && !serverPaused && !serverStopping
+	stateMu.Unlock()
+	return running
+}
+
+// stateIsFrozen reports whether new connections/logins must be rejected (paused or stopping).
+func stateIsFrozen() bool {
+	stateMu.Lock()
+	frozen := serverPaused || serverStopping
+	stateMu.Unlock()
+	return frozen
+}
+
+func stateSet(started, paused, stopping bool) {
+	stateMu.Lock()
+	serverStarted = started
+	serverPaused = paused
+	serverStopping = stopping
+	stateMu.Unlock()
+}
+
+func stateSetStarted(val bool) {
+	stateMu.Lock()
+	serverStarted = val
+	stateMu.Unlock()
+}
+
+func stateSetPaused(val bool) {
+	stateMu.Lock()
+	serverPaused = val
+	stateMu.Unlock()
+}
+
+func stateSetStopping(val bool) {
+	stateMu.Lock()
+	serverStopping = val
+	stateMu.Unlock()
+}
+
+func stateIsStopping() bool {
+	stateMu.Lock()
+	stopping := serverStopping
+	stateMu.Unlock()
+	return stopping
+}
+
+// setHTTPServer stores the active HTTP server under its own lock.
+func setHTTPServer(s *http.Server) {
+	httpServerMu.Lock()
+	httpServer = s
+	httpServerMu.Unlock()
+}
+
+func getHTTPServer() *http.Server {
+	httpServerMu.Lock()
+	s := httpServer
+	httpServerMu.Unlock()
+	return s
+}
 
 //////////////////////////////////////////////////////////////////////////////////////////////////////
 //   Server start-up   ///////////////////////////////////////////////////////////////////////////////
@@ -101,15 +200,23 @@ var (
 // This function will block the thread that it is ran on until the server either errors, or is manually shut-down. To run code after the
 // server starts/stops/pauses/etc, use the provided server callback setter functions.
 func Start(s *ServerSettings) {
+	stateMu.Lock()
 	if serverStarted || serverPaused {
+		stateMu.Unlock()
 		return
 	}
-	serverStarted = true
+	stateMu.Unlock()
+	resetServerLifecycle()
+	// Signal full termination of this invocation on every exit path.
+	defer close(serverDoneChan)
+	stateSetStarted(true)
 	fmt.Println("  _______                __\n |   _   |.-----..-----.|  |--..-----..----.\n |.  |___||. _  ||. _  ||.    ||. -__||.  _|\n |.  |   ||:. . ||:. __||: |: ||:    ||: |\n |:  |   |'-----'|: |   '--'--''-----''--'\n |::.. . |       '--' - Game Server -\n '-------'\n\n ")
 	fmt.Println("Starting server...")
 	// Set server settings
 	if s != nil {
 		if !s.verify() {
+			// Verify failed before the server came up: clear lifecycle flags so Start can be retried.
+			stateSet(false, false, false)
 			return
 		}
 		settings = s
@@ -173,6 +280,7 @@ func Start(s *ServerSettings) {
 		if dbErr != nil {
 			fmt.Println("Database error:", dbErr.Error())
 			fmt.Println("Shutting down...")
+			stateSet(false, false, false)
 			return
 		}
 		fmt.Println("Database initialized")
@@ -180,14 +288,15 @@ func Start(s *ServerSettings) {
 
 	// Recover state
 	if settings.EnableRecovery {
-		recoverState()
+		result := recoverState()
+		logRecoveryResult(result)
 	}
 
 	// Start socket listener
 	if settings.TLS {
-		httpServer = makeServer("/wss", settings.TLS)
+		setHTTPServer(makeServer("/wss", settings.TLS))
 	} else {
-		httpServer = makeServer("/ws", settings.TLS)
+		setHTTPServer(makeServer("/ws", settings.TLS))
 	}
 
 	// Run callback
@@ -206,17 +315,9 @@ func Start(s *ServerSettings) {
 	if doneErr != http.ErrServerClosed {
 		fmt.Println("Fatal server error:", doneErr.Error())
 
-		if !serverStopping {
-			fmt.Println("Disconnecting users...")
-
-			// Pause server
-			core.Pause()
-			actions.Pause()
-			database.Pause()
-
-			// Save state
-			if settings.EnableRecovery {
-				saveState()
+		if !stateIsStopping() {
+			if shutErr := shutDownAfterFatal(); shutErr != nil {
+				fmt.Println("Error during shut-down:", shutErr.Error())
 			}
 		}
 	}
@@ -258,7 +359,7 @@ func (settings *ServerSettings) verify() bool {
 			return false
 		}
 		var d []byte
-		if err := ioutil.WriteFile(settings.RecoveryLocation+"/test.txt", d, 0644); err != nil {
+		if err := os.WriteFile(settings.RecoveryLocation+"/test.txt", d, 0644); err != nil {
 			fmt.Println("RecoveryLocation error:", err)
 			fmt.Println("Shutting down...")
 			return false
@@ -274,8 +375,11 @@ func (settings *ServerSettings) verify() bool {
 }
 
 func makeServer(handleDir string, tls bool) *http.Server {
-	server := &http.Server{Addr: settings.IP + ":" + strconv.Itoa(settings.Port)}
-	http.HandleFunc(handleDir, socketInitializer)
+	// Use a dedicated ServeMux per server so Start() can be called more than once in the same
+	// process without panicking on a duplicate DefaultServeMux registration.
+	mux := http.NewServeMux()
+	mux.HandleFunc(handleDir, socketInitializer)
+	server := &http.Server{Addr: settings.IP + ":" + strconv.Itoa(settings.Port), Handler: mux}
 	if tls {
 		go func() {
 			err := server.ListenAndServeTLS(settings.CertFile, settings.PrivKeyFile)
@@ -296,17 +400,28 @@ func makeServer(handleDir string, tls bool) *http.Server {
 //   Server actions   ////////////////////////////////////////////////////////////////////////////////
 //////////////////////////////////////////////////////////////////////////////////////////////////////
 
-// Pause will log all Users off and prevent anyone from logging in. All rooms and their variables created by the server will remain in memory.
-// Same goes for rooms created by Users unless RoomDeleteOnLeave in ServerSettings is set to true.
+// Pause will log all Users off and prevent anyone from logging in or establishing new connections.
+// All rooms and their variables created by the server will remain in memory. Same goes for rooms
+// created by Users unless RoomDeleteOnLeave in ServerSettings is set to true.
 func Pause() {
-	if !serverPaused {
-		serverPaused = true
-
+	stateMu.Lock()
+	alreadyPaused := serverPaused
+	serverPaused = true
+	stateMu.Unlock()
+	if !alreadyPaused {
 		fmt.Println("Pausing server...")
 
-		core.Pause()
+		// Freeze first so no new logins/connections can mutate state while Users are kicked.
+		core.Freeze()
 		actions.Pause()
 		database.Pause()
+
+		// Kick all logged-in Users. Rooms and their variables stay in memory.
+		core.Pause()
+
+		// Close every remaining socket (including connections that never logged in) so their
+		// session loops exit and return their connection slots.
+		conns.closeAll()
 
 		// Run callback
 		if pauseCallback != nil {
@@ -315,15 +430,18 @@ func Pause() {
 
 		fmt.Println("Server paused")
 
-		serverStarted = false
+		stateSetStarted(false)
 	}
 
 }
 
 // Resume will allow Users to login again after pausing the server.
 func Resume() {
-	if serverPaused {
-		serverStarted = true
+	stateMu.Lock()
+	paused := serverPaused
+	stateMu.Unlock()
+	if paused {
+		stateSetStarted(true)
 
 		fmt.Println("Resuming server...")
 		core.Resume()
@@ -337,59 +455,193 @@ func Resume() {
 
 		fmt.Println("Server resumed")
 
-		serverPaused = false
+		stateSetPaused(false)
 	}
 }
 
 // ShutDown will log all Users off, save the state of the server if EnableRecovery in ServerSettings is set to true, then shut the server down.
+// The snapshot is taken BEFORE any User is disconnected so rooms, invite lists and variables are captured intact: the server is
+// first frozen (new connections and logins are rejected), the room snapshot is written, and only then are online Users kicked.
 func ShutDown() error {
-	if !serverStopping {
-		serverStopping = true
+	if !stateIsStopping() {
+		stateSetStopping(true)
 		fmt.Println("Disconnecting users...")
 
-		// Pause server
-		core.Pause()
+		// 1. Freeze: reject new connections and logins before touching any room or User.
+		core.Freeze()
 		actions.Pause()
 		database.Pause()
 
-		// Save state
+		// 2. Take the room snapshot while every room is still intact. A write failure is
+		//    observable and no half-written file is ever left behind (see writeState).
 		if settings.EnableRecovery {
-			saveState()
+			if saveErr := saveState(); saveErr != nil {
+				// Surface the failed snapshot, but still kick Users and stop the HTTP server so
+				// no connection or listener is leaked before returning the error.
+				fmt.Println("Error saving state:", saveErr)
+				core.Pause()
+				conns.closeAll()
+				getHTTPServer().Shutdown(context.Background())
+				stateSet(false, false, true)
+				waitForStartExit(10 * time.Second)
+				return saveErr
+			}
 		}
 
-		// Shut server down
+		// 3. Kick all Users now that the snapshot is safely on disk.
+		core.Pause()
+
+		// Close every remaining socket so all connection slots are returned before the listener
+		// stops accepting.
+		conns.closeAll()
+
+		// 4. Shut server down. This causes ListenAndServe to return and the blocked Start() to
+		//    proceed toward its own exit.
 		fmt.Println("Shutting server down...")
-		shutdownErr := httpServer.Shutdown(context.Background())
-		if shutdownErr != http.ErrServerClosed {
+		shutdownErr := getHTTPServer().Shutdown(context.Background())
+		if shutdownErr != http.ErrServerClosed && shutdownErr != nil {
 			return shutdownErr
+		}
+
+		// 5. Clear the lifecycle flags so Start() can run again in the same process. The rooms
+		//    survive in memory and are reconciled by recovery on the next Start (in tests this is
+		//    what proves the snapshot on disk, not leftover memory, rebuilt the rooms).
+		stateSet(false, false, true)
+
+		// 6. Wait for the Start() goroutine to fully return so a later Start() cannot race with
+		//    this run's teardown.
+		if !waitForStartExit(10 * time.Second) {
+			return errors.New("timed out waiting for the previous server to fully stop")
 		}
 	}
 	//
 	return nil
 }
 
+// shutDownAfterFatal mirrors ShutDown's safe ordering when the HTTP server died on its own.
+func shutDownAfterFatal() error {
+	stateSetStopping(true)
+
+	// 1. Freeze new connections and logins.
+	core.Freeze()
+	actions.Pause()
+	database.Pause()
+
+	// 2. Snapshot rooms while they are still intact.
+	var saveErr error
+	if settings.EnableRecovery {
+		saveErr = saveState()
+		if saveErr != nil {
+			fmt.Println("Error saving state:", saveErr)
+		}
+	}
+
+	// 3. Kick all Users.
+	core.Pause()
+
+	// Close every remaining socket so all connection slots are returned.
+	conns.closeAll()
+
+	stateSetStarted(false)
+	stateSetPaused(false)
+
+	//
+	return saveErr
+}
+
+// resetServerLifecycle clears the package-level lifecycle flags and connection counter so Start()
+// can be invoked again in the same process (e.g. in tests). Rooms are intentionally NOT cleared:
+// recovery is responsible for repopulating them. Callbacks are deliberately preserved because the
+// public API only allows registering them before Start, so a re-Start must keep them in effect.
+func resetServerLifecycle() {
+	stateMu.Lock()
+	serverStarted = false
+	serverPaused = false
+	serverStopping = false
+	stateMu.Unlock()
+	serverEndChan = make(chan error, 1)
+	serverDoneChan = make(chan struct{})
+	setHTTPServer(nil)
+	conns.reset()
+	actions.ResetState()
+	database.ResetState()
+	core.ResetState()
+}
+
+// waitForStartExit blocks until the current Start() goroutine has fully returned. It is called by
+// ShutDown() so that a subsequent Start() in the same process cannot race with the previous run.
+func waitForStartExit(timeout time.Duration) bool {
+	ch := serverDoneChan
+	select {
+	case <-ch:
+		return true
+	case <-time.After(timeout):
+		return false
+	}
+}
+
 //////////////////////////////////////////////////////////////////////////////////////////////////////
 //   Saving and recovery   ///////////////////////////////////////////////////////////////////////////
 //////////////////////////////////////////////////////////////////////////////////////////////////////
 
-func saveState() {
+// recoveryFilePrefix and recoveryFileSuffix identify Gopher recovery snapshot files.
+const (
+	recoveryFilePrefix = "Gopher Recovery"
+	recoveryFileSuffix = ".grf"
+)
+
+func saveState() error {
 	fmt.Println("Saving server state...")
 	saveErr := writeState(getState(), settings.RecoveryLocation)
 	if saveErr != nil {
 		fmt.Println("Error saving state:", saveErr)
-		return
+		return saveErr
 	}
 	fmt.Println("Save state successful")
+	return nil
 }
 
+// writeState marshals the room snapshot and writes it atomically: data is first written to a
+// temporary file in the same folder, synced, and only renamed to the final file name once the
+// whole write succeeded. A failure therefore can never leave a half-written snapshot that a
+// later start-up might mistake for a valid one. Any temporary file left behind is removed.
 func writeState(stateObj serverRestore, saveFolder string) error {
-	state, err := json.Marshal(stateObj)
+	state, err := json.MarshalIndent(stateObj, "", "    ")
 	if err != nil {
-		return err
+		return fmt.Errorf("failed to marshal recovery state: %w", err)
 	}
-	err = ioutil.WriteFile(saveFolder+"/Gopher Recovery - "+time.Now().Format("2006-01-02 15-04-05")+".grf", state, 0644)
+
+	finalPath := filepath.Join(saveFolder, recoveryFilePrefix+" - "+time.Now().Format("2006-01-02 15-04-05")+recoveryFileSuffix)
+	tmpPath := finalPath + ".tmp"
+
+	// Clean up a stale temp file no matter how this function exits.
+	defer func() {
+		if _, statErr := os.Stat(tmpPath); statErr == nil {
+			os.Remove(tmpPath)
+		}
+	}()
+
+	tmpFile, err := os.OpenFile(tmpPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0644)
 	if err != nil {
-		return err
+		return fmt.Errorf("failed to create recovery file: %w", err)
+	}
+
+	if _, err = tmpFile.Write(state); err != nil {
+		tmpFile.Close()
+		return fmt.Errorf("failed to write recovery file: %w", err)
+	}
+	// Flush to disk before the rename so the final file is complete on durable storage.
+	if err = tmpFile.Sync(); err != nil {
+		tmpFile.Close()
+		return fmt.Errorf("failed to sync recovery file: %w", err)
+	}
+	if err = tmpFile.Close(); err != nil {
+		return fmt.Errorf("failed to close recovery file: %w", err)
+	}
+
+	// Atomic replace: readers either see the old file or the complete new one, never a partial.
+	if err = os.Rename(tmpPath, finalPath); err != nil {
+		return fmt.Errorf("failed to finalize recovery file: %w", err)
 	}
 
 	return nil
@@ -401,68 +653,122 @@ func getState() serverRestore {
 	}
 }
 
-func recoverState() {
+// recoverState finds the newest VALID snapshot in the recovery folder and restores its rooms.
+// Instead of silently giving up, it returns an explicit RecoveryResult describing every outcome:
+// an unreadable folder, no candidate files, snapshots that all fail to parse, an empty snapshot,
+// or the number of rooms restored (along with any per-room errors).
+func recoverState() RecoveryResult {
 	fmt.Println("Recovering previous state...")
+	result := RecoveryResult{Errors: []error{}}
 
-	// Get last recovery file
-	files, fileErr := ioutil.ReadDir(settings.RecoveryLocation)
-	if fileErr != nil {
-		fmt.Println("Error recovering state:", fileErr)
-		return
+	entries, readErr := os.ReadDir(settings.RecoveryLocation)
+	if readErr != nil {
+		result.Reason = RecoveryReasonReadDirFailed
+		result.Errors = append(result.Errors, readErr)
+		return result
 	}
-	var newestFile string
-	var newestTime int64
-	for _, f := range files {
-		if len(f.Name()) < 19 || f.Name()[0:15] != "Gopher Recovery" {
+
+	// Collect snapshot candidates, newest modification time first.
+	type candidate struct {
+		name string
+		mod  time.Time
+	}
+	var candidates []candidate
+	for _, entry := range entries {
+		if entry.IsDir() {
 			continue
 		}
-		fi, err := os.Stat(settings.RecoveryLocation + "/" + f.Name())
-		if err != nil {
-			fmt.Println("Error recovering state:", err)
-			return
+		name := entry.Name()
+		if !strings.HasPrefix(name, recoveryFilePrefix) || !strings.HasSuffix(name, recoveryFileSuffix) {
+			continue
 		}
-		currTime := fi.ModTime().Unix()
-		if currTime > newestTime {
-			newestTime = currTime
-			newestFile = f.Name()
+		info, infoErr := entry.Info()
+		if infoErr != nil {
+			result.Errors = append(result.Errors, fmt.Errorf("could not stat recovery file '%s': %w", name, infoErr))
+			continue
 		}
+		candidates = append(candidates, candidate{name: name, mod: info.ModTime()})
 	}
 
-	// Read file
-	r, err := ioutil.ReadFile(settings.RecoveryLocation + "/" + newestFile)
-	if err != nil {
-		fmt.Println("Error recovering state:", err)
-		return
+	if len(candidates) == 0 {
+		result.Reason = RecoveryReasonNoCandidates
+		return result
 	}
+	sort.Slice(candidates, func(i, j int) bool {
+		if candidates[i].mod.Equal(candidates[j].mod) {
+			return candidates[i].name > candidates[j].name
+		}
+		return candidates[i].mod.After(candidates[j].mod)
+	})
 
-	// Convert JSON
+	// Walk newest -> oldest and use the first snapshot that parses into usable content.
 	var recovery serverRestore
-	if err = json.Unmarshal(r, &recovery); err != nil {
-		fmt.Println("Error recovering state:", err)
-		return
+	var used string
+	for _, cand := range candidates {
+		data, readFileErr := os.ReadFile(filepath.Join(settings.RecoveryLocation, cand.name))
+		if readFileErr != nil {
+			result.Errors = append(result.Errors, fmt.Errorf("could not read recovery file '%s': %w", cand.name, readFileErr))
+			continue
+		}
+		var parsed serverRestore
+		if jsonErr := json.Unmarshal(data, &parsed); jsonErr != nil {
+			result.Errors = append(result.Errors, fmt.Errorf("recovery file '%s' is corrupted and was skipped: %w", cand.name, jsonErr))
+			continue
+		}
+		recovery = parsed
+		used = cand.name
+		break
 	}
+
+	if used == "" {
+		result.Reason = RecoveryReasonAllInvalid
+		return result
+	}
+	result.Candidate = used
 
 	if recovery.R == nil || len(recovery.R) == 0 {
-		fmt.Println("No rooms to restore!")
-		return
+		result.Reason = RecoveryReasonEmptySnapshot
+		return result
 	}
 
-	// Recover rooms
+	// Recover rooms: type, privacy, owner, capacity, invites and variables.
 	for name, val := range recovery.R {
 		room, roomErr := core.NewRoom(name, val.T, val.P, val.M, val.O)
 		if roomErr != nil {
-			fmt.Println("Error recovering room '"+name+"':", roomErr)
+			result.Errors = append(result.Errors, fmt.Errorf("error recovering room '%s': %w", name, roomErr))
 			continue
 		}
 		for _, userName := range val.I {
-			invErr := room.AddInvite(userName)
-			if invErr != nil {
-				fmt.Println("Error inviting '"+userName+"' to the room '"+name+"':", invErr)
+			if invErr := room.AddInvite(userName); invErr != nil {
+				result.Errors = append(result.Errors, fmt.Errorf("error inviting '%s' to room '%s': %w", userName, name, invErr))
 			}
 		}
-		room.SetVariables(val.V)
+		if len(val.V) > 0 {
+			room.SetVariables(val.V)
+		}
+		result.Recovered++
 	}
 
 	//
-	fmt.Println("State recovery successful")
+	return result
+}
+
+// logRecoveryResult prints an explicit message for every recovery outcome so start-up is never
+// silent about why rooms were or were not restored.
+func logRecoveryResult(result RecoveryResult) {
+	for _, e := range result.Errors {
+		fmt.Println("Recovery note:", e.Error())
+	}
+	switch result.Reason {
+	case RecoveryReasonOK:
+		fmt.Printf("State recovery successful: %d room(s) restored from '%s'\n", result.Recovered, result.Candidate)
+	case RecoveryReasonReadDirFailed:
+		fmt.Println("State recovery skipped: recovery directory could not be read")
+	case RecoveryReasonNoCandidates:
+		fmt.Println("State recovery skipped: no recovery snapshots were found")
+	case RecoveryReasonAllInvalid:
+		fmt.Println("State recovery skipped: every recovery snapshot failed to parse; no rooms were restored")
+	case RecoveryReasonEmptySnapshot:
+		fmt.Printf("State recovery finished: newest valid snapshot '%s' contained no rooms\n", result.Candidate)
+	}
 }

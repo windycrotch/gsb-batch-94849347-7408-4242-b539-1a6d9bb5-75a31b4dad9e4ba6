@@ -24,7 +24,7 @@ var (
 	inited        bool   = false
 )
 
-//TABLE & COLUMN NAMES
+// TABLE & COLUMN NAMES
 const (
 	tableUsers    = "users"
 	tableFriends  = "friends"
@@ -160,4 +160,12 @@ func Resume() {
 		serverStarted = true
 		serverPaused = false
 	}
+}
+
+// ResetState is a test helper that clears the package's lifecycle flags so the server can be
+// started again inside the same process. It is not meant for production use and does not touch
+// any open SQL connection.
+func ResetState() {
+	serverStarted = false
+	serverPaused = false
 }
