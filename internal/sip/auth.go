@@ -55,6 +55,15 @@ func ParseChallenge(header string) (*Challenge, error) {
 			ch.Opaque = val
 		}
 	}
+	// A digest challenge without realm or nonce cannot produce a valid
+	// Authorization; treat it as unparseable so callers return the original
+	// challenge response instead of retrying with bogus/empty credentials.
+	if ch.Realm == "" {
+		return nil, errors.New("sip: digest challenge missing realm")
+	}
+	if ch.Nonce == "" {
+		return nil, errors.New("sip: digest challenge missing nonce")
+	}
 	return ch, nil
 }
 

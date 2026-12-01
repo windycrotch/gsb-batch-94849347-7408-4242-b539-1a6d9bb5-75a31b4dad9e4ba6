@@ -2,6 +2,7 @@ package sip
 
 import (
 	"net"
+	"sync"
 	"time"
 )
 
@@ -13,6 +14,13 @@ const maxSIPMessageSize = 65535
 type Conn struct {
 	conn    *net.UDPConn
 	recvBuf []byte // reusable receive buffer
+
+	// writeMu guards Send against Close. Readers (Sends) hold the read lock;
+	// Close takes the write lock, so once Close returns no Send can be in
+	// flight or start afterwards. A Send after Close fails with net.ErrClosed
+	// instead of writing onto a closed connection.
+	writeMu sync.RWMutex
+	closed  bool
 }
 
 // Listen creates a new SIP UDP connection bound to the given address.
@@ -29,8 +37,15 @@ func Listen(network, address string) (*Conn, error) {
 	return &Conn{conn: conn, recvBuf: make([]byte, maxSIPMessageSize)}, nil
 }
 
-// Send sends raw data to the given address.
+// Send sends raw data to the given address. It fails with net.ErrClosed once
+// Close has been called (or is in progress), and never writes to a closed
+// underlying socket.
 func (c *Conn) Send(data []byte, addr net.Addr) error {
+	c.writeMu.RLock()
+	defer c.writeMu.RUnlock()
+	if c.closed {
+		return net.ErrClosed
+	}
 	udpAddr, ok := addr.(*net.UDPAddr)
 	if !ok {
 		return &net.AddrError{Err: "not a UDP address", Addr: addr.String()}
@@ -61,7 +76,14 @@ func (c *Conn) LocalAddr() net.Addr {
 	return c.conn.LocalAddr()
 }
 
-// Close closes the underlying UDP connection.
+// Close closes the underlying UDP connection. It is idempotent and blocks
+// until any in-flight Send has completed, after which all further Sends fail.
 func (c *Conn) Close() error {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	if c.closed {
+		return nil
+	}
+	c.closed = true
 	return c.conn.Close()
 }

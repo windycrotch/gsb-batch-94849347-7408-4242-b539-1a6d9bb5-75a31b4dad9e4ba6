@@ -1,6 +1,7 @@
 package sip
 
 import (
+	"context"
 	"crypto/rand"
 	"errors"
 	"fmt"
@@ -44,7 +45,9 @@ func NewTransactionManager(conn *Conn) *TransactionManager {
 }
 
 // Stop shuts down the read loop and cancels all pending transactions.
-// Blocked Send() and ReadResponse() calls unblock via the done channel.
+// Blocked Send()/SendCtx() and ReadResponse() calls unblock immediately via
+// the done channel, and every pending branch is dropped so no transaction
+// residue survives shutdown.
 func (tm *TransactionManager) Stop() {
 	tm.mu.Lock()
 	if tm.stopped {
@@ -60,7 +63,24 @@ func (tm *TransactionManager) Stop() {
 // Send sends a SIP request and waits for the first response.
 // It auto-generates a Via header with a unique branch if none is set.
 // Returns the first response (provisional or final).
+//
+// This is a context-free wrapper around SendCtx; prefer SendCtx in callers
+// that need to unblock promptly on context cancellation.
 func (tm *TransactionManager) Send(req *Message, dst *net.UDPAddr, timeout time.Duration) (*Message, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	return tm.SendCtx(ctx, req, dst)
+}
+
+// SendCtx sends a SIP request and waits for the first response, bounded by
+// both the per-attempt timeout and ctx. It auto-generates a Via header with a
+// unique branch if none is set. Returns the first response (provisional or
+// final).
+//
+// The branch registered for this call is always removed again before return
+// (send failure, timeout, context cancellation, or manager stop), so a failed
+// attempt never leaves residue in the transaction table.
+func (tm *TransactionManager) SendCtx(ctx context.Context, req *Message, dst *net.UDPAddr) (*Message, error) {
 	tm.mu.Lock()
 	if tm.stopped {
 		tm.mu.Unlock()
@@ -90,8 +110,10 @@ func (tm *TransactionManager) Send(req *Message, dst *net.UDPAddr, timeout time.
 		return nil, err
 	}
 
-	// Wait for first response, timeout, or stop.
-	timer := time.NewTimer(timeout)
+	// Wait for first response, timeout, ctx cancellation, or stop.
+	// Every exit path below removes the branch itself; callers that want to
+	// keep consuming responses (INVITE flows) use ReadResponse(ReadResponseCtx).
+	timer := time.NewTimer(contextTimeout(ctx, defaultTxTimeout))
 	defer timer.Stop()
 	select {
 	case resp := <-tx.respCh:
@@ -99,14 +121,33 @@ func (tm *TransactionManager) Send(req *Message, dst *net.UDPAddr, timeout time.
 	case <-timer.C:
 		tm.removeTx(branch)
 		return nil, ErrTransactionTimeout
+	case <-ctx.Done():
+		tm.removeTx(branch)
+		return nil, ctx.Err()
 	case <-tm.done:
+		tm.removeTx(branch)
 		return nil, ErrTransactionStopped
 	}
 }
 
+// defaultTxTimeout bounds a transaction wait when the caller's context has no
+// deadline of its own.
+const defaultTxTimeout = 5 * time.Second
+
 // ReadResponse reads the next response for a transaction identified by its Via branch.
 // Used after Send() to consume subsequent provisional/final responses (e.g., for INVITE flows).
+//
+// Context-free wrapper around ReadResponseCtx.
 func (tm *TransactionManager) ReadResponse(branch string, timeout time.Duration) (*Message, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	return tm.ReadResponseCtx(ctx, branch)
+}
+
+// ReadResponseCtx is ReadResponse bounded by both ctx and the ctx-deadline
+// derived timeout. It unblocks immediately on context cancellation or
+// TransactionManager.Stop().
+func (tm *TransactionManager) ReadResponseCtx(ctx context.Context, branch string) (*Message, error) {
 	tm.mu.Lock()
 	tx, ok := tm.pending[branch]
 	tm.mu.Unlock()
@@ -114,13 +155,15 @@ func (tm *TransactionManager) ReadResponse(branch string, timeout time.Duration)
 		return nil, errors.New("sip: no pending transaction for branch")
 	}
 
-	timer := time.NewTimer(timeout)
+	timer := time.NewTimer(contextTimeout(ctx, defaultTxTimeout))
 	defer timer.Stop()
 	select {
 	case resp := <-tx.respCh:
 		return resp, nil
 	case <-timer.C:
 		return nil, ErrTransactionTimeout
+	case <-ctx.Done():
+		return nil, ctx.Err()
 	case <-tm.done:
 		return nil, ErrTransactionStopped
 	}

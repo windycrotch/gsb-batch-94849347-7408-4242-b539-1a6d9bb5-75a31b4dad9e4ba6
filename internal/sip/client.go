@@ -55,9 +55,16 @@ func (c *Client) LocalAddr() net.Addr {
 	return c.conn.LocalAddr()
 }
 
-// Close shuts down the client.
+// Close shuts down the client. It is idempotent: concurrent or repeated calls
+// do nothing after the first. The transaction manager stops (releasing every
+// blocked SendRegister with ErrTransactionStopped) before the connection is
+// closed, guaranteeing no further REGISTER or auth retry is transmitted.
 func (c *Client) Close() error {
 	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return nil
+	}
 	c.closed = true
 	c.mu.Unlock()
 	c.tm.Stop()
@@ -80,9 +87,24 @@ func (c *Client) OnIncoming(fn func(*Message)) {
 	})
 }
 
-// SendRegister sends a REGISTER request.
-// Handles 401 auth challenges automatically.
-// Returns (response code, WWW-Authenticate or reason, error).
+// SendRegister sends a REGISTER request and returns its final result.
+//
+// It handles a 401 digest challenge exactly once: the retried REGISTER carries
+// an Authorization header built from the challenge and its result (success,
+// rejection, timeout, or shutdown) is what the caller receives. Provisional
+// responses (1xx) preceding the challenge/final response are consumed rather
+// than mistaken for the final answer.
+//
+// Guarantees:
+//   - If the WWW-Authenticate header cannot be parsed, no retry is sent and
+//     the original 401 is returned.
+//   - The retry uses a fresh branch and an incremented CSeq (buildRequest).
+//   - Every branch created by this call is removed from the transaction
+//     table on return, on every path (success, auth failure, timeout, close).
+//   - If the client is closed while waiting, or before the retry is sent, the
+//     call returns ErrTransactionStopped promptly and sends nothing further.
+//
+// Returns (final response code, WWW-Authenticate header or reason phrase, error).
 func (c *Client) SendRegister(ctx context.Context) (int, string, error) {
 	c.mu.Lock()
 	if c.closed {
@@ -91,42 +113,91 @@ func (c *Client) SendRegister(ctx context.Context) (int, string, error) {
 	}
 	c.mu.Unlock()
 
+	// First REGISTER (no credentials).
 	req := c.buildRequest("REGISTER", "sip:"+c.cfg.Domain, nil)
+	resp, err := c.tm.SendCtx(ctx, req, c.cfg.ServerAddr)
+	if err != nil {
+		// SendCtx already removed the branch.
+		return 0, "", err
+	}
+	// SendCtx generated the Via branch on req; read it after the send so the
+	// cleanup below targets the real pending transaction.
+	firstBranch := req.ViaBranch()
+	// The transaction stays pending while we drain provisionals; make sure it
+	// is removed on every exit path.
+	defer c.tm.RemoveTx(firstBranch)
 
-	timeout := contextTimeout(ctx, 5*time.Second)
-	resp, err := c.tm.Send(req, c.cfg.ServerAddr, timeout)
+	// Consume provisional responses (100 Trying, 180 ...) until a final one.
+	resp, err = c.waitFinal(ctx, firstBranch, resp)
 	if err != nil {
 		return 0, "", err
 	}
-	branch := req.ViaBranch()
-	defer c.tm.RemoveTx(branch)
 
-	// Handle 401 auth challenge.
-	if resp.StatusCode == 401 {
-		authHdr := resp.Header("WWW-Authenticate")
-		ch, err := ParseChallenge(authHdr)
-		if err != nil {
-			return 401, authHdr, nil
-		}
-		creds := &Credentials{
-			Username: c.cfg.Username,
-			Password: c.cfg.Password,
-		}
-		authVal := BuildAuthorization(ch, creds, "REGISTER", "sip:"+c.cfg.Domain)
-
-		// Retry with Authorization.
-		retry := c.buildRequest("REGISTER", "sip:"+c.cfg.Domain, map[string]string{
-			"Authorization": authVal,
-		})
-		resp, err = c.tm.Send(retry, c.cfg.ServerAddr, timeout)
-		if err != nil {
-			return 0, "", err
-		}
-		retryBranch := retry.ViaBranch()
-		defer c.tm.RemoveTx(retryBranch)
+	// Final response that is not a digest challenge: it is the registration
+	// result as-is.
+	if resp.StatusCode != 401 {
+		return resp.StatusCode, resp.Reason, nil
 	}
 
-	return resp.StatusCode, resp.Reason, nil
+	// 401: parse the challenge. An unparseable challenge means we must not
+	// emit an unauthenticated retry — hand the original 401 back.
+	authHdr := resp.Header("WWW-Authenticate")
+	ch, err := ParseChallenge(authHdr)
+	if err != nil {
+		return 401, authHdr, nil
+	}
+
+	// Re-check shutdown after processing the challenge: never send a retry on
+	// a closed connection, and give the waiting caller a definite error.
+	c.mu.Lock()
+	closed := c.closed
+	c.mu.Unlock()
+	if closed {
+		return 0, "", ErrTransactionStopped
+	}
+
+	creds := &Credentials{
+		Username: c.cfg.Username,
+		Password: c.cfg.Password,
+	}
+	authVal := BuildAuthorization(ch, creds, "REGISTER", "sip:"+c.cfg.Domain)
+
+	// Authenticated retry: fresh branch, incremented CSeq (buildRequest).
+	retry := c.buildRequest("REGISTER", "sip:"+c.cfg.Domain, map[string]string{
+		"Authorization": authVal,
+	})
+	retryResp, err := c.tm.SendCtx(ctx, retry, c.cfg.ServerAddr)
+	if err != nil {
+		// SendCtx already removed the retry branch.
+		return 0, "", err
+	}
+	retryBranch := retry.ViaBranch()
+	defer c.tm.RemoveTx(retryBranch)
+
+	// The retry's result is the final registration result — drain any
+	// provisionals it produced as well.
+	retryResp, err = c.waitFinal(ctx, retryBranch, retryResp)
+	if err != nil {
+		return 0, "", err
+	}
+	return retryResp.StatusCode, retryResp.Reason, nil
+}
+
+// waitFinal consumes responses for branch until a final (>=200) response is
+// reached, the context is canceled, or the transaction manager stops.
+// The first response may already be final, in which case it is returned
+// unchanged. The branch remains registered with the caller (SendRegister owns
+// its removal via defer).
+func (c *Client) waitFinal(ctx context.Context, branch string, first *Message) (*Message, error) {
+	resp := first
+	for resp.StatusCode < 200 {
+		next, err := c.tm.ReadResponseCtx(ctx, branch)
+		if err != nil {
+			return nil, err
+		}
+		resp = next
+	}
+	return resp, nil
 }
 
 // SendKeepalive sends a CRLF NAT keepalive packet to the server.

@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+### Bug fixes
+- The `internal/sip` mini-stack's REGISTER flow now converges on an explainable result across auth retry, timeout, and shutdown instead of each path cleaning up independently. `Client.SendRegister` consumes provisional (1xx) responses before deciding on the final answer, so a `100 Trying` preceding a `401` no longer short-circuits digest authentication; the authenticated retry's result is always the result returned to the caller. A `401` whose `WWW-Authenticate` header cannot be parsed (non-Digest scheme, or missing `realm`/`nonce`) now returns the original `401` instead of emitting an unauthenticated retry, and the retry always uses a fresh Via branch with an incremented CSeq. Context cancellation and client `Close` unblock every in-flight send/read immediately with `ErrTransactionStopped`; every branch a registration creates is removed on every exit path (success, auth failure, timeout, cancellation, close), leaving no residue in the transaction table. `Conn` writes after `Close` now fail with `net.ErrClosed` and cannot hit a closed socket (`Close` is idempotent and blocks until in-flight `Send`s finish), and concurrent transactions remain isolated by Via branch so one call's timeout cannot affect another.
+
 ## v0.7.0
 
 ### Bug fixes
