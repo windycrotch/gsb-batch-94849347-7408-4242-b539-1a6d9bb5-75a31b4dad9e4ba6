@@ -16,6 +16,25 @@ import (
 // Keep headroom for that bounded burst while the pipe writer is scheduled.
 const muxInputSlots = 4096
 
+// OutputAudioCodec pins the single audio encoding every viewer receives for
+// the whole session, no matter how source codecs alternate during failover
+// (AAC, AC-3/E-AC-3, MP2, LATM, ...). Source audio is always decoded and
+// re-encoded to this fixed profile, so a primary/backup switch can never
+// change the codec, sample rate, channel layout, or bitrate downstream.
+const (
+	OutputAudioCodec    = "aac"
+	OutputAudioProfile  = "aac_low"
+	OutputAudioRate     = 48000
+	OutputAudioChannels = 2
+	OutputAudioBitrate  = "128k"
+)
+
+// OutputAudioArgs returns the FFmpeg encoder arguments that normalise every
+// source audio track onto the session's single fixed AAC configuration.
+func OutputAudioArgs() []string {
+	return []string{"-c:a", OutputAudioCodec, "-profile:a", OutputAudioProfile, "-ar", strconv.Itoa(OutputAudioRate), "-ac", strconv.Itoa(OutputAudioChannels), "-b:a", OutputAudioBitrate, "-threads:a", "1"}
+}
+
 type Mux struct {
 	decodeCount  atomic.Int64
 	decodeWindow atomic.Int64
@@ -36,7 +55,10 @@ func Remux(parent context.Context, binary string, emit func([]byte), versions ..
 		version = versions[0] % 32
 	}
 	ctx, cancel := context.WithCancel(parent)
-	cmd := exec.CommandContext(ctx, binary, "-nostdin", "-hide_banner", "-loglevel", "error", "-filter_threads", "1", "-filter_complex_threads", "1", "-threads", "1", "-probesize", "262144", "-analyzeduration", "500000", "-fflags", "+genpts+discardcorrupt", "-dts_delta_threshold", "0.5", "-f", "mpegts", "-i", "pipe:0", "-map", "0:v:0", "-map", "0:a:0", "-c:v", "copy", "-c:a", "aac", "-profile:a", "aac_low", "-ar", "48000", "-ac", "2", "-b:a", "128k", "-threads:a", "1", "-mpegts_flags", "+resend_headers+initial_discontinuity", "-tables_version", strconv.Itoa(version), "-muxdelay", "0", "-muxpreload", "0", "-f", "mpegts", "pipe:1")
+	args := []string{"-nostdin", "-hide_banner", "-loglevel", "error", "-filter_threads", "1", "-filter_complex_threads", "1", "-threads", "1", "-probesize", "262144", "-analyzeduration", "500000", "-fflags", "+genpts+discardcorrupt", "-dts_delta_threshold", "0.5", "-f", "mpegts", "-i", "pipe:0", "-map", "0:v:0", "-map", "0:a:0", "-c:v", "copy"}
+	args = append(args, OutputAudioArgs()...)
+	args = append(args, "-mpegts_flags", "+resend_headers+initial_discontinuity", "-tables_version", strconv.Itoa(version), "-muxdelay", "0", "-muxpreload", "0", "-f", "mpegts", "pipe:1")
+	cmd := exec.CommandContext(ctx, binary, args...)
 	stdin, e := cmd.StdinPipe()
 	if e != nil {
 		cancel()

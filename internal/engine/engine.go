@@ -45,7 +45,30 @@ type Engine struct {
 	Preempt      func()
 	mu           sync.Mutex
 	live         map[string]Status
+	// activePrimary tracks the in-flight primary per channel, including the
+	// window inside promote() before the next status tick publishes it. This
+	// lets an in-process output bind to the source it is actually serving.
+	activePrimaryMu sync.Mutex
+	activePrimary   map[string]int64
 }
+
+// setActivePrimary records the channel's current primary synchronously.
+func (e *Engine) setActivePrimary(channel string, id int64) {
+	e.activePrimaryMu.Lock()
+	if e.activePrimary == nil {
+		e.activePrimary = map[string]int64{}
+	}
+	e.activePrimary[channel] = id
+	e.activePrimaryMu.Unlock()
+}
+
+// ActivePrimary returns the channel's in-flight primary, or 0 if unknown.
+func (e *Engine) ActivePrimary(channel string) int64 {
+	e.activePrimaryMu.Lock()
+	defer e.activePrimaryMu.Unlock()
+	return e.activePrimary[channel]
+}
+
 type Status struct {
 	PrimaryProcess   int    `json:"primary_process,omitempty"`
 	GhostProcess     int    `json:"ghost_process,omitempty"`
@@ -92,6 +115,14 @@ type chunk struct {
 	at   time.Time
 	data []byte
 }
+
+// Back-to-back output failures cannot retry forever: an input the mux cannot
+// package would otherwise restart the output process in an endless loop while
+// the source itself still looks healthy. After this many consecutive failures
+// the active source is treated as failed, so recruitment moves playback to a
+// genuinely healthy source instead of burning process slots.
+const maxConsecutiveOutputFailures = 6
+
 type feed struct {
 	process        atomic.Int64
 	bufferDuration time.Duration
@@ -263,7 +294,13 @@ func (e *Engine) Run(parent context.Context, channel string, emit func([]byte)) 
 			recoveryJob.Finish("paused")
 		}
 	}()
-	outputCodec := ""
+	// outputVideoCodec records the video codec of the running output. The mux
+	// always re-encodes source audio onto one fixed AAC configuration (see
+	// media.OutputAudioArgs), so source audio codec alternation must never
+	// restart the output: viewers keep one continuous, identically-encoded
+	// stream across every primary/backup failover. Only an incompatible video
+	// codec requires a fresh output process.
+	outputVideoCodec := ""
 	muxVersion := 0
 	failovers := 0
 	defer func() {
@@ -278,6 +315,9 @@ func (e *Engine) Run(parent context.Context, channel string, emit func([]byte)) 
 		e.mu.Lock()
 		delete(e.live, channel)
 		e.mu.Unlock()
+		e.activePrimaryMu.Lock()
+		delete(e.activePrimary, channel)
+		e.activePrimaryMu.Unlock()
 	}()
 	send := func(v event) {
 		select {
@@ -380,12 +420,28 @@ func (e *Engine) Run(parent context.Context, channel string, emit func([]byte)) 
 			record(f.candidate.StreamID, catalog.Result{Success: false, Reason: reason, Stalls: 1, PlaybackSeconds: time.Since(f.lastRecorded).Seconds()})
 		}
 	}
-	startMux := func(f *feed, restart bool) error {
-		if (restart || (outputCodec != "" && outputCodec != f.info.Codec+"/"+f.info.AudioCodec)) && mux != nil {
+	startMux := func(f *feed, videoCodecChanged bool) error {
+		// Audio codec changes in the source are invisible downstream: the
+		// remux normalises audio to one fixed AAC profile for the whole
+		// session, so they must never tear down a healthy output process.
+		// Defend against a caller that forgets to flag a video codec change.
+		if mux != nil && outputVideoCodec != "" && outputVideoCodec != f.info.Codec {
+			videoCodecChanged = true
+		}
+		// A stopped output can never recover; always replace it rather than
+		// replaying a standby into a dead process (which would poison the
+		// failover that is supposed to restore playback).
+		if mux != nil && mux.Stopped() {
 			mux.Close()
 			muxVersion = (muxVersion + 1) % 32
 			mux = nil
 		}
+		if videoCodecChanged && mux != nil {
+			mux.Close()
+			muxVersion = (muxVersion + 1) % 32
+			mux = nil
+		}
+		createdHere := mux == nil
 		if mux == nil {
 			var err error
 			if e.NewOutput != nil {
@@ -394,20 +450,32 @@ func (e *Engine) Run(parent context.Context, channel string, emit func([]byte)) 
 				mux, err = media.Remux(ctx, e.Binary, emit, muxVersion)
 			}
 			muxStarted = time.Now()
-			outputCodec = f.info.Codec + "/" + f.info.AudioCodec
 			if err != nil {
 				mux = nil
 				return err
 			}
+			outputVideoCodec = f.info.Codec
 		}
 		for _, b := range f.replay() {
 			if !mux.Send(b) {
+				// A freshly created output that refuses the standby replay is
+				// dead on arrival. Close and clear it so the caller's retry
+				// accounting drives the breaker instead of leaving a stopped
+				// mux cached where later health checks cannot replace it.
+				if createdHere {
+					mux.Close()
+					mux = nil
+				}
 				return errors.New("output backpressure")
 			}
 		}
 		return nil
 	}
-	outputFailed := func(reason string) {
+	// outputFailed records a failed output process and schedules one bounded
+	// retry with exponential backoff. It reports true when the failure streak
+	// trips the circuit breaker; the caller must then isolate the active
+	// source so an unpublishable input cannot restart the output forever.
+	outputFailed := func(reason string) bool {
 		if mux != nil {
 			mux.Close()
 			mux = nil
@@ -424,6 +492,7 @@ func (e *Engine) Run(parent context.Context, channel string, emit func([]byte)) 
 		}
 		recoveryJob.Stage(reason + "; retrying output")
 		recordEvent("output_recovery", channel, 0, reason)
+		return outputFailures >= maxConsecutiveOutputFailures
 	}
 	// Poll the saved tuner preference at most once per second per playing channel.
 	var height int
@@ -573,10 +642,13 @@ func (e *Engine) Run(parent context.Context, channel string, emit func([]byte)) 
 	promote := func(f *feed) error {
 		old := primary
 		primary = f
+		e.setActivePrimary(channel, f.candidate.StreamID)
 		if ghost == f {
 			ghost = nil
 		}
-		restart := old != nil && old.info.Codec != f.info.Codec
+		// Only a video codec change can require a new output process. The
+		// remux pins output audio to one AAC profile regardless of source.
+		videoCodecChanged := old != nil && old.info.Codec != f.info.Codec
 		if hadPrimary {
 			failovers++
 			reason := "replacement source ready"
@@ -586,7 +658,7 @@ func (e *Engine) Run(parent context.Context, channel string, emit func([]byte)) 
 			recordEvent("failover", channel, f.candidate.StreamID, reason)
 		}
 		hadPrimary = true
-		return startMux(f, restart)
+		return startMux(f, videoCodecChanged)
 	}
 	recruit()
 	tick := time.NewTicker(100 * time.Millisecond)
@@ -655,6 +727,8 @@ func (e *Engine) Run(parent context.Context, channel string, emit func([]byte)) 
 				f.buffer(ev.data)
 				if primary == f && mux != nil {
 					if !mux.Send(ev.data) {
+						// The tick loop owns the bounded retry and, once the
+						// streak trips the breaker, demotes this source.
 						outputFailed("Output queue or process stopped")
 					}
 				}
@@ -690,21 +764,86 @@ func (e *Engine) Run(parent context.Context, channel string, emit func([]byte)) 
 					audioStalled = true
 				}
 			}
-			if primary != nil && !primary.unhealthy(now) && !audioStalled {
+			// demotePrimary moves a failing source out of the primary slot,
+			// promoting a healthy standby when one exists. If the replacement
+			// output cannot be created and the retry streak is already at the
+			// breaker limit, the standby is failed too rather than leaving the
+			// channel pointed at an output it can never start. The caller still
+			// owns removing the original feed with its failure reason.
+			demotePrimary := func(bad *feed) {
+				if primary != bad {
+					return
+				}
+				if ghost != nil && !ghost.unhealthy(now) {
+					replacement := ghost
+					if err := promote(ghost); err != nil {
+						if outputFailed("Could not start replacement output") {
+							ghost = nil
+							primary = nil
+							remove(replacement, true, "replacement output could not be started")
+							outputFailures = 0
+						}
+					}
+				} else {
+					primary = nil
+				}
+			}
+			// tripBreaker stops an unpublishable source from restarting the
+			// output indefinitely: it is recorded as failed and replaced, so
+			// recruitment finds a genuinely healthy source and the retry
+			// streak cannot grow without bound.
+			tripBreaker := func(bad *feed, reason string) {
+				if bad == nil {
+					return
+				}
+				demotePrimary(bad)
+				remove(bad, true, reason)
+				outputFailures = 0
+				lastRecruit = time.Time{} // Recruiting a replacement is immediately allowed.
+			}
+			// Source health is evaluated independently of output-process
+			// health. A primary whose transport or decoded audio is bad is
+			// replaced immediately; a separate block below then looks after
+			// the output process. Keeping them apart ensures an output that
+			// dies on still-progressing input is still detected and retried.
+			if primary != nil && (primary.unhealthy(now) || audioStalled) {
+				bad := primary
+				demotePrimary(bad)
+				reason := "video, audio, or transport stalled"
+				if audioStalled {
+					reason = "source audio could not be decoded"
+				}
+				remove(bad, true, reason)
+			}
+			if primary != nil {
 				if mux != nil {
 					at := mux.LastOutput()
 					if at.IsZero() {
 						at = muxStarted
 					}
-					if mux.Stopped() {
-						outputFailed("Output process stopped")
-					} else if now.Sub(at) > 5*time.Second {
-						outputFailed("Output stopped delivering media")
+					// A dead or silent output is recorded once; while the
+					// exponential backoff is pending we do not keep counting
+					// the same failure every tick, which would otherwise reach
+					// the breaker without ever attempting a real restart.
+					stopped := mux.Stopped()
+					silent := !stopped && now.Sub(at) > 5*time.Second
+					if (stopped || silent) && now.Before(outputRetry) {
+						// Backoff pending: wait it out without re-counting.
+					} else if stopped {
+						if outputFailed("Output process stopped") {
+							tripBreaker(primary, "output process failed repeatedly")
+						}
+					} else if silent {
+						if outputFailed("Output stopped delivering media") {
+							tripBreaker(primary, "output stalled repeatedly")
+						}
 					}
 				}
-				if mux == nil && !now.Before(outputRetry) {
+				if mux == nil && !now.Before(outputRetry) && primary != nil {
 					if err := startMux(primary, false); err != nil {
-						outputFailed("Output restart failed; keeping healthy feeds")
+						if outputFailed("Output restart failed; keeping healthy feeds") {
+							tripBreaker(primary, "output could not be started")
+						}
 					}
 				}
 				if mux != nil && !mux.LastOutput().IsZero() {
@@ -717,21 +856,6 @@ func (e *Engine) Run(parent context.Context, channel string, emit func([]byte)) 
 						outputFailures = 0
 					}
 				}
-			}
-			if primary != nil && (primary.unhealthy(now) || audioStalled) {
-				bad := primary
-				if ghost != nil && !ghost.unhealthy(now) {
-					if err := promote(ghost); err != nil {
-						outputFailed("Could not start replacement output")
-					}
-				} else {
-					primary = nil
-				}
-				reason := "video, audio, or transport stalled"
-				if audioStalled {
-					reason = "source audio could not be decoded"
-				}
-				remove(bad, true, reason)
 			}
 			if ghost != nil && ghost.unhealthy(now) {
 				bad := ghost
@@ -772,7 +896,9 @@ func (e *Engine) Run(parent context.Context, channel string, emit func([]byte)) 
 				status.PrimaryProcess = int(primary.process.Load())
 				status.PrimaryBytes = primary.analyzer.Snapshot().Bytes
 				status.Codec = primary.info.Codec
-				status.AudioCodec = "aac"
+				// Output audio is normalised to one fixed encoding for the whole
+				// session; the source codec is reported separately for diagnostics.
+				status.AudioCodec = media.OutputAudioCodec
 				status.SourceAudioCodec = primary.info.AudioCodec
 				status.Width = primary.info.Width
 				status.Height = primary.info.Height
