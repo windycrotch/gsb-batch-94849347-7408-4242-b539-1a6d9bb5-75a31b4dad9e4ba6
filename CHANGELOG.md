@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **`MemoryTexture` / `MemoryTextureCreator`** — CPU-backed reference implementation of `Texture`,
+  `TextureUpdater`, `TextureRegionUpdater` and `TextureCreator` for tests, headless rendering and as
+  executable documentation of the texture interfaces. `UpdateRegion` validates region, `ImageDataLayout`
+  and data size in one self-consistent pass before reading a single byte: the region must be non-empty and
+  inside the texture bounds; a zero `BytesPerRow` resolves to the tight row width while a non-zero one must
+  be at least `region width * 4`; `Offset` plus the last byte derived from `BytesPerRow`/`RowsPerImage` must
+  lie within `data` (checked in 64-bit arithmetic). Any violation returns an error and leaves the texture
+  untouched. `Destroy` is idempotent and goroutine-safe; after it, `UpdateData`/`UpdateRegion` fail with
+  the new `ErrTextureDestroyed` and no pixel write can take effect.
+
 ### Changed
 
 - **Go floor raised to 1.27** (`go.mod` `go 1.27.0`). The go line follows the support window N/N−1: 1.25 has reached
