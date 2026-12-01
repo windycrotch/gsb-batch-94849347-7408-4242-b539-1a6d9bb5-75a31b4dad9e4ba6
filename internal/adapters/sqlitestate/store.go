@@ -459,13 +459,15 @@ func (s *Store) OpenEpoch(ctx context.Context) (*models.Epoch, error) {
 	// Read back the full row
 	var epoch models.Epoch
 	var startedAt string
-	err = s.db.QueryRowContext(ctx,
+	var startLSN, endLSN sql.NullString
+	if err := s.db.QueryRowContext(ctx,
 		`SELECT id, started_at, start_lsn, end_lsn, row_count, status FROM epochs WHERE id = ?`, id).
-		Scan(&epoch.ID, &startedAt, &epoch.StartLSN, &epoch.EndLSN, &epoch.RowCount, &epoch.Status)
-	if err != nil {
+		Scan(&epoch.ID, &startedAt, &startLSN, &endLSN, &epoch.RowCount, &epoch.Status); err != nil {
 		return nil, fmt.Errorf("failed to read back epoch: %w", err)
 	}
 	epoch.StartedAt, _ = time.Parse("2006-01-02 15:04:05", startedAt)
+	epoch.StartLSN = startLSN.String
+	epoch.EndLSN = endLSN.String
 	return &epoch, nil
 }
 
@@ -492,22 +494,16 @@ func (s *Store) MarkEpochMerged(ctx context.Context, epochID int64) error {
 
 // GetOpenEpoch returns the most recent open epoch, or nil if none exists.
 func (s *Store) GetOpenEpoch(ctx context.Context) (*models.Epoch, error) {
-	var epoch models.Epoch
-	var startedAt string
-	var committedAt sql.NullString
-	err := s.db.QueryRowContext(ctx,
+	epoch, err := scanEpochRow(s.db.QueryRowContext(ctx,
 		`SELECT id, started_at, committed_at, start_lsn, end_lsn, row_count, status
-		 FROM epochs WHERE status = 'open' ORDER BY id DESC LIMIT 1`).
-		Scan(&epoch.ID, &startedAt, &committedAt, &epoch.StartLSN, &epoch.EndLSN, &epoch.RowCount, &epoch.Status)
+		 FROM epochs WHERE status = 'open' ORDER BY id DESC LIMIT 1`))
 	if err == sql.ErrNoRows {
 		return nil, nil
 	}
 	if err != nil {
 		return nil, fmt.Errorf("failed to get open epoch: %w", err)
 	}
-	epoch.StartedAt, _ = time.Parse("2006-01-02 15:04:05", startedAt)
-	epoch.CommittedAt = parseNullTimePtr(committedAt)
-	return &epoch, nil
+	return epoch, nil
 }
 
 // GetCommittedEpochs returns all committed epochs ordered by id ascending.
@@ -522,36 +518,46 @@ func (s *Store) GetCommittedEpochs(ctx context.Context) ([]models.Epoch, error) 
 
 	var epochs []models.Epoch
 	for rows.Next() {
-		var epoch models.Epoch
-		var startedAt string
-		var committedAt sql.NullString
-		if err := rows.Scan(&epoch.ID, &startedAt, &committedAt, &epoch.StartLSN, &epoch.EndLSN, &epoch.RowCount, &epoch.Status); err != nil {
+		epoch, err := scanEpochRow(rows)
+		if err != nil {
 			return nil, fmt.Errorf("failed to scan epoch: %w", err)
 		}
-		epoch.StartedAt, _ = time.Parse("2006-01-02 15:04:05", startedAt)
-		epoch.CommittedAt = parseNullTimePtr(committedAt)
-		epochs = append(epochs, epoch)
+		epochs = append(epochs, *epoch)
 	}
 	return epochs, rows.Err()
 }
 
 // GetLatestMergedEpoch returns the most recently merged epoch, or nil if none exists.
 func (s *Store) GetLatestMergedEpoch(ctx context.Context) (*models.Epoch, error) {
-	var epoch models.Epoch
-	var startedAt string
-	var committedAt sql.NullString
-	err := s.db.QueryRowContext(ctx,
+	epoch, err := scanEpochRow(s.db.QueryRowContext(ctx,
 		`SELECT id, started_at, committed_at, start_lsn, end_lsn, row_count, status
-		 FROM epochs WHERE status = 'merged' ORDER BY id DESC LIMIT 1`).
-		Scan(&epoch.ID, &startedAt, &committedAt, &epoch.StartLSN, &epoch.EndLSN, &epoch.RowCount, &epoch.Status)
+		 FROM epochs WHERE status = 'merged' ORDER BY id DESC LIMIT 1`))
 	if err == sql.ErrNoRows {
 		return nil, nil
 	}
 	if err != nil {
 		return nil, fmt.Errorf("failed to get latest merged epoch: %w", err)
 	}
+	return epoch, nil
+}
+
+// scanEpochRow scans one epochs row using nullable scans for the LSN columns,
+// which are NULL until an epoch is committed. start_lsn/end_lsn stay empty
+// strings in the domain model when the database holds NULL.
+func scanEpochRow(scanner interface {
+	Scan(dest ...any) error
+}) (*models.Epoch, error) {
+	var epoch models.Epoch
+	var startedAt string
+	var committedAt, startLSN, endLSN sql.NullString
+	if err := scanner.Scan(&epoch.ID, &startedAt, &committedAt, &startLSN, &endLSN,
+		&epoch.RowCount, &epoch.Status); err != nil {
+		return nil, err
+	}
 	epoch.StartedAt, _ = time.Parse("2006-01-02 15:04:05", startedAt)
 	epoch.CommittedAt = parseNullTimePtr(committedAt)
+	epoch.StartLSN = startLSN.String
+	epoch.EndLSN = endLSN.String
 	return &epoch, nil
 }
 

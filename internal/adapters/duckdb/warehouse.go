@@ -275,10 +275,37 @@ func (w *Warehouse) MergeStageToRaw(ctx context.Context, stageTable string, rawT
 }
 
 // MergeStageToRawForEpoch merges staged data for a specific epoch into the raw table.
-// It handles _deleted tombstones (DELETE from raw WHERE PK matches) and deduplicates
-// non-deleted rows by primary key (keeping the latest rowid per PK).
-// After merging, processed rows are removed from the stage table.
+//
+// Guarantees:
+//
+//   - Atomic: every step for the epoch runs inside one DuckDB transaction. A
+//     failure (or context cancellation) rolls the whole merge back, so the
+//     epoch is never half-applied and remains fully retryable.
+//   - Idempotent: calling it again for an epoch whose stage rows were already
+//     processed is a no-op, because a successful run deletes every stage row
+//     stamped with that epoch. Re-running cannot produce duplicate raw rows.
+//   - Primary-key correct: within the epoch, only the latest stage row per
+//     primary key (highest rowid) wins. A tombstone that is the latest row for
+//     a key deletes it from raw; a later non-deleted row resurrects it.
+//
+// An epoch is considered "landed" for a table only when this call returns nil.
+// The caller must not mark the epoch as merged on error.
 func (w *Warehouse) MergeStageToRawForEpoch(ctx context.Context, stageTable string, rawTable string, primaryKeys []string, epochID int64) error {
+	if len(primaryKeys) == 0 {
+		return fmt.Errorf("cannot merge epoch %d for %s: table has no primary key", epochID, stageTable)
+	}
+
+	// A table may simply have no staged rows for this epoch. Missing or empty
+	// stage input is a successful no-op so retries and epochs spanning a subset
+	// of tables converge without error.
+	exists, err := w.TableExists(ctx, stageTable)
+	if err != nil {
+		return fmt.Errorf("failed to check stage table for epoch %d: %w", epochID, err)
+	}
+	if !exists {
+		return nil
+	}
+
 	quotedRaw := quoteIdentifier(rawTable)
 	quotedStage := quoteIdentifier(stageTable)
 	quotedPKs := make([]string, len(primaryKeys))
@@ -287,53 +314,72 @@ func (w *Warehouse) MergeStageToRawForEpoch(ctx context.Context, stageTable stri
 	}
 	pkList := strings.Join(quotedPKs, ", ")
 
-	// Step 1: Handle tombstones — DELETE from raw WHERE PK matches deleted rows in stage
-	deleteTombstoneSQL := fmt.Sprintf(
-		`DELETE FROM %s WHERE (%s) IN (
-			SELECT %s FROM %s WHERE "_epoch" = $1 AND "_deleted" = true
-		)`, quotedRaw, pkList, pkList, quotedStage)
-
-	if _, err := w.db.ExecContext(ctx, deleteTombstoneSQL, epochID); err != nil {
-		return fmt.Errorf("failed to apply tombstones for epoch %d: %w", epochID, err)
-	}
-
-	// Step 2: Dedup non-deleted stage rows — keep latest rowid per PK within this epoch
-	// Then delete matching PKs from raw and insert from stage
-	dedupCTE := fmt.Sprintf(
-		`WITH deduped AS (
+	// Latest row per primary key within this epoch. rowid is DuckDB's stable
+	// physical insert order, so the highest rowid is the most recent change.
+	// Both live rows and tombstones participate: the winner's _deleted flag
+	// decides whether the key is upserted or removed from raw.
+	latestCTE := fmt.Sprintf(`
+		WITH epoch_rows AS (
 			SELECT *, ROW_NUMBER() OVER (PARTITION BY %s ORDER BY rowid DESC) AS _rn
 			FROM %s
-			WHERE "_epoch" = $1 AND ("_deleted" = false OR "_deleted" IS NULL)
-		)`, pkList, quotedStage)
+			WHERE "_epoch" = $1
+		)
+		SELECT * FROM epoch_rows WHERE _rn = 1`, pkList, quotedStage)
 
-	// Delete matching PKs from raw for rows that will be upserted
-	deleteMatchSQL := fmt.Sprintf(
-		`%s
-		DELETE FROM %s WHERE (%s) IN (
-			SELECT %s FROM deduped WHERE _rn = 1
-		)`, dedupCTE, quotedRaw, pkList, pkList)
+	// ROW(...) is required for multi-column IN subqueries in DuckDB; with a
+	// single primary key it renders as ROW(id), which compares correctly.
+	rowPK := "ROW(" + pkList + ")"
 
-	if _, err := w.db.ExecContext(ctx, deleteMatchSQL, epochID); err != nil {
+	tombstoneDelete := fmt.Sprintf(`
+		DELETE FROM %s WHERE %s IN (
+			SELECT %s FROM (%s) WHERE "_deleted" = true
+		)`, quotedRaw, rowPK, rowPK, latestCTE)
+
+	// Remove the raw rows that will be replaced by live (non-deleted) winners.
+	rawDelete := fmt.Sprintf(`
+		DELETE FROM %s WHERE %s IN (
+			SELECT %s FROM (%s) WHERE "_deleted" = false OR "_deleted" IS NULL
+		)`, quotedRaw, rowPK, rowPK, latestCTE)
+
+	// Insert only the live winners, dropping helper and metadata columns.
+	rawInsert := fmt.Sprintf(`
+		INSERT INTO %s
+		SELECT * EXCLUDE (_rn, "_epoch", "_deleted")
+		FROM (%s)
+		WHERE "_deleted" = false OR "_deleted" IS NULL`, quotedRaw, latestCTE)
+
+	// Drop every stage row belonging to this epoch. Rows of other epochs stay
+	// untouched and will be merged under their own epoch IDs.
+	stageCleanup := fmt.Sprintf(`DELETE FROM %s WHERE "_epoch" = $1`, quotedStage)
+
+	tx, err := w.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("failed to begin merge transaction for epoch %d: %w", epochID, err)
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_ = tx.Rollback()
+		}
+	}()
+
+	if _, err := tx.ExecContext(ctx, tombstoneDelete, epochID); err != nil {
+		return fmt.Errorf("failed to apply tombstones for epoch %d: %w", epochID, err)
+	}
+	if _, err := tx.ExecContext(ctx, rawDelete, epochID); err != nil {
 		return fmt.Errorf("failed to delete matching PKs for epoch %d: %w", epochID, err)
 	}
-
-	// Step 3: Insert deduped non-deleted rows into raw (excluding metadata columns)
-	// Get column list from raw table to know which columns to insert
-	insertSQL := fmt.Sprintf(
-		`%s
-		INSERT INTO %s SELECT * EXCLUDE (_rn, "_epoch", "_deleted") FROM deduped WHERE _rn = 1`,
-		dedupCTE, quotedRaw)
-
-	if _, err := w.db.ExecContext(ctx, insertSQL, epochID); err != nil {
-		return fmt.Errorf("failed to insert deduped rows for epoch %d: %w", epochID, err)
+	if _, err := tx.ExecContext(ctx, rawInsert, epochID); err != nil {
+		return fmt.Errorf("failed to insert merged rows for epoch %d: %w", epochID, err)
+	}
+	if _, err := tx.ExecContext(ctx, stageCleanup, epochID); err != nil {
+		return fmt.Errorf("failed to clean up stage for epoch %d: %w", epochID, err)
 	}
 
-	// Step 4: Clean up — remove processed epoch rows from stage
-	cleanupSQL := fmt.Sprintf(`DELETE FROM %s WHERE "_epoch" = $1`, quotedStage)
-	if _, err := w.db.ExecContext(ctx, cleanupSQL, epochID); err != nil {
-		return fmt.Errorf("failed to cleanup stage for epoch %d: %w", epochID, err)
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("failed to commit merge for epoch %d: %w", epochID, err)
 	}
-
+	committed = true
 	return nil
 }
 

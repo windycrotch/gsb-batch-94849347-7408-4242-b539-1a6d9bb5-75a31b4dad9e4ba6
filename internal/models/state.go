@@ -42,21 +42,23 @@ const (
 
 // Common audit events.
 const (
-	EventSyncStart     = "sync.start"
-	EventSyncComplete  = "sync.complete"
-	EventSyncFailure   = "sync.failure"
-	EventCDCSetup      = "cdc.setup"
-	EventCDCStart      = "cdc.start"
-	EventCDCStop       = "cdc.stop"
-	EventCDCError      = "cdc.error"
-	EventCDCTeardown   = "cdc.teardown"
-	EventFeatureRun    = "feature.run"
-	EventFeatureError  = "feature.error"
-	EventExport        = "export.complete"
-	EventInit          = "project.init"
-	EventStateMigrated = "state.migrated"
-	EventLockAcquired  = "lock.acquired"
-	EventLockReleased  = "lock.released"
+	EventSyncStart      = "sync.start"
+	EventSyncComplete   = "sync.complete"
+	EventSyncFailure    = "sync.failure"
+	EventCDCSetup       = "cdc.setup"
+	EventCDCStart       = "cdc.start"
+	EventCDCStop        = "cdc.stop"
+	EventCDCError       = "cdc.error"
+	EventCDCTeardown    = "cdc.teardown"
+	EventCDCLagExceeded = "cdc.lag_exceeded"
+	EventCDCEpochMerged = "cdc.epoch_merged"
+	EventFeatureRun     = "feature.run"
+	EventFeatureError   = "feature.error"
+	EventExport         = "export.complete"
+	EventInit           = "project.init"
+	EventStateMigrated  = "state.migrated"
+	EventLockAcquired   = "lock.acquired"
+	EventLockReleased   = "lock.released"
 )
 
 // Watermark represents a named progress checkpoint.
