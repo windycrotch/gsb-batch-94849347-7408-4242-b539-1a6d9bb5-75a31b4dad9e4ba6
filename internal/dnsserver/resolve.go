@@ -24,10 +24,35 @@ type tsigAuthResult struct {
 	keyFound bool
 }
 
+// tsigSignState describes the TSIG provenance of the bytes returned by resolveAuthenticated.
+// It is built entirely from request-scoped values, so concurrent requests can never share or
+// cross-contaminate each other's signing context.
+type tsigSignState struct {
+	// present reports whether the request carried a TSIG record for a configured key, i.e.
+	// whether the response is expected to be authenticated.
+	present bool
+	// signed reports whether the returned bytes currently carry a valid TSIG RR whose MAC
+	// covers exactly those bytes.
+	signed bool
+	// reqMAC is the request MAC that must prefix any response MAC computed later (RFC 2845 §4.2).
+	reqMAC []byte
+	key    tsig.Key
+	// errCode is the TSIG error variable embedded in the response signature (0 on success).
+	errCode uint16
+}
+
 func (s *Server) resolve(queryBytes, respBuf []byte, transportSize int) (int, string, dns.RCode, error) {
+	written, qName, rCode, _, err := s.resolveAuthenticated(queryBytes, respBuf, transportSize)
+	return written, qName, rCode, err
+}
+
+// resolveAuthenticated executes a query and returns the serialized response together with the
+// TSIG signing state of its bytes. The returned state lets the UDP transport re-authenticate a
+// rate-limit slip truncation against the final wire message instead of the pre-truncation bytes.
+func (s *Server) resolveAuthenticated(queryBytes, respBuf []byte, transportSize int) (int, string, dns.RCode, tsigSignState, error) {
 	auth, err := s.authenticateTSIG(queryBytes)
 	if err != nil {
-		return 0, "", dns.RCodeFormatError, fmt.Errorf("%w: %w", ErrMalformedQuery, err)
+		return 0, "", dns.RCodeFormatError, tsigSignState{}, fmt.Errorf("%w: %w", ErrMalformedQuery, err)
 	}
 
 	var msg dns.Message
@@ -35,18 +60,18 @@ func (s *Server) resolve(queryBytes, respBuf []byte, transportSize int) (int, st
 		if errors.Is(unpackErr, dns.ErrMultipleOPT) {
 			written, optErr := s.handleMultipleOPT(&msg, respBuf)
 			if optErr != nil {
-				return 0, "", dns.RCodeFormatError, optErr
+				return 0, "", dns.RCodeFormatError, tsigSignState{}, optErr
 			}
-			return written, "", dns.RCodeFormatError, nil
+			return written, "", dns.RCodeFormatError, tsigSignState{}, nil
 		}
-		return 0, "", dns.RCodeFormatError, fmt.Errorf("%w: %w", ErrMalformedQuery, unpackErr)
+		return 0, "", dns.RCodeFormatError, tsigSignState{}, fmt.Errorf("%w: %w", ErrMalformedQuery, unpackErr)
 	}
 
 	if msg.Header.IsResponse() {
-		return 0, "", 0, ErrResponsePacket
+		return 0, "", 0, tsigSignState{}, ErrResponsePacket
 	}
 	if len(msg.Questions) == 0 {
-		return 0, "", dns.RCodeFormatError, fmt.Errorf("%w: zero questions found", ErrMalformedQuery)
+		return 0, "", dns.RCodeFormatError, tsigSignState{}, fmt.Errorf("%w: zero questions found", ErrMalformedQuery)
 	}
 
 	q := msg.Questions[0]
@@ -64,7 +89,7 @@ func (s *Server) resolve(queryBytes, respBuf []byte, transportSize int) (int, st
 		res, updateErr = s.handleUpdate(q.Name, auth.payload, auth.present, auth.errCode)
 		if updateErr != nil {
 			s.metrics.IncRFC2136("rejected")
-			return 0, qName, dns.RCodeFormatError, fmt.Errorf("%w: %w", ErrMalformedQuery, updateErr)
+			return 0, qName, dns.RCodeFormatError, tsigSignState{}, fmt.Errorf("%w: %w", ErrMalformedQuery, updateErr)
 		}
 	default:
 		res = dns.Result{RCode: dns.RCodeNotImplemented}
@@ -73,21 +98,41 @@ func (s *Server) resolve(queryBytes, respBuf []byte, transportSize int) (int, st
 	maxSize := dns.MaxPayloadSize(transportSize, msg.EDNS0Size)
 	written, packErr := msg.PackResponse(respBuf, res, maxSize)
 	if packErr != nil {
-		return 0, qName, res.RCode, fmt.Errorf("%w: %w", ErrSerialization, packErr)
+		return 0, qName, res.RCode, tsigSignState{}, fmt.Errorf("%w: %w", ErrSerialization, packErr)
 	}
 	if written == 0 {
-		return 0, qName, res.RCode, fmt.Errorf("%w: zero bytes packed", ErrSerialization)
+		return 0, qName, res.RCode, tsigSignState{}, fmt.Errorf("%w: zero bytes packed", ErrSerialization)
 	}
 
-	if auth.present && auth.keyFound {
-		signedLen, signErr := tsig.Sign(respBuf, written, auth.rec.MAC, auth.key, auth.errCode, time.Now())
-		if signErr == nil {
-			written = signedLen
+	state := tsigSignState{
+		present: auth.present && auth.keyFound,
+		key:     auth.key,
+		errCode: auth.errCode,
+	}
+	if auth.rec != nil {
+		state.reqMAC = auth.rec.MAC
+	}
+
+	if state.present {
+		signedLen, signErr := tsig.Sign(respBuf, written, state.reqMAC, state.key, state.errCode, time.Now())
+		if signErr != nil {
+			// The response must never mix an unsigned body with a stale or partial signature.
+			// Count the failure in its own independent stream and keep the message explicitly
+			// unsigned; verification counters recorded in authenticateTSIG are untouched.
+			s.metrics.IncTSIGSignFailure()
+			s.logger.Error("failed to sign TSIG response; emitting unsigned response",
+				slog.String("key", state.key.Name),
+				slog.Any("error", signErr),
+			)
+			s.metrics.IncResponses(res.RCode)
+			return written, qName, res.RCode, state, nil
 		}
+		written = signedLen
+		state.signed = true
 	}
 
 	s.metrics.IncResponses(res.RCode)
-	return written, qName, res.RCode, nil
+	return written, qName, res.RCode, state, nil
 }
 
 func (s *Server) handleMultipleOPT(msg *dns.Message, respBuf []byte) (int, error) {

@@ -412,6 +412,11 @@ func MaxPayloadSize(transportSize, edns0Size int) int {
 // and Additional record counts, and truncates the payload to retain only the Question section.
 // This forces legitimate DNS clients/resolvers to fall back to TCP transport while
 // mitigating UDP amplification attacks.
+//
+// It is transport- and TSIG-agnostic: a signed message's stripped TSIG pseudo-record is simply
+// part of the zeroed Additional section, and the caller is responsible for either re-signing the
+// finalized slip bytes or sending them unsigned. The bytes beyond the returned length up to
+// written are zeroed, preventing pooled-buffer residue from being mistaken for message content.
 func TruncateToSlip(buf []byte, written int) int {
 	if len(buf) < headerSize || written < headerSize || written > len(buf) {
 		return written
@@ -423,7 +428,9 @@ func TruncateToSlip(buf []byte, written int) int {
 	flags := binary.BigEndian.Uint16(payload[2:4]) | 0x0200
 	binary.BigEndian.PutUint16(payload[2:4], flags)
 
-	// Zero out Answer (ANCount), Authority (NSCount), and Additional (ARCount)
+	// Zero out Answer (ANCount), Authority (NSCount), and Additional (ARCount). For a signed
+	// message this also removes the TSIG pseudo-record from the section accounting, leaving a
+	// distinct question-only message the caller can re-sign or emit without a dangling record.
 	binary.BigEndian.PutUint16(payload[6:8], 0)
 	binary.BigEndian.PutUint16(payload[8:10], 0)
 	binary.BigEndian.PutUint16(payload[10:12], 0)
@@ -445,8 +452,12 @@ func TruncateToSlip(buf []byte, written int) int {
 
 	// Add 4 bytes for Type (2) + QClass (2)
 	offset += 4
-	if offset <= len(payload) {
-		return offset
+	if offset > len(payload) {
+		return headerSize
 	}
-	return headerSize
+
+	// Scrub the remainder of the occupied buffer so stale answer/TSIG bytes from a pooled
+	// allocation cannot survive into the next serialization of this slice.
+	clear(payload[offset:written])
+	return offset
 }

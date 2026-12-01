@@ -230,3 +230,63 @@ func Verify(payloadWithoutTSIG []byte, rec *Record, key Key, now time.Time) (uin
 
 	return 0, nil
 }
+
+// VerifyResponse validates the HMAC of an inbound TSIG-signed *response* (RFC 2845 §4.3).
+//
+// Response messages are hashed verbatim: unlike request verification, the OriginalID field is
+// NOT restored into the header, because the MAC was computed over the response's own wire ID.
+// The request MAC recorded by the caller is prepended to the digest as required for response
+// chaining (RFC 2845 §4.2). Key name, algorithm and time-skew checks are shared with Verify.
+// payloadWithoutTSIG is the exact signed wire message as returned by Extract, i.e. the bytes
+// actually transmitted up to (but excluding) the TSIG record.
+func VerifyResponse(payloadWithoutTSIG, requestMAC []byte, rec *Record, key Key, now time.Time) (uint16, error) {
+	if CanonicalName(key.Name) != rec.Name {
+		return dns.TSIGErrBadKey, ErrBadKey
+	}
+
+	if CanonicalAlgorithm(key.Algorithm) != rec.Algorithm {
+		return dns.TSIGErrBadAlg, ErrBadAlgorithm
+	}
+
+	nowUnix := now.Unix()
+	var skew uint64
+	switch {
+	case nowUnix >= 0 && uint64(nowUnix) >= rec.TimeSigned:
+		skew = uint64(nowUnix) - rec.TimeSigned
+	case nowUnix >= 0:
+		skew = rec.TimeSigned - uint64(nowUnix)
+	default:
+		skew = rec.TimeSigned
+	}
+	fudge := uint64(rec.Fudge)
+	if fudge == 0 {
+		fudge = defaultFudge
+	}
+	if skew > fudge {
+		return dns.TSIGErrBadTime, ErrBadTime
+	}
+
+	h, err := newHasher(rec.Algorithm, key.Secret)
+	if err != nil {
+		return dns.TSIGErrBadAlg, err
+	}
+
+	if len(requestMAC) > 0 {
+		var reqMACLen [2]byte
+		binary.BigEndian.PutUint16(reqMACLen[:], uint16(min(len(requestMAC), 65535)))
+		h.Write(reqMACLen[:])
+		h.Write(requestMAC)
+	}
+
+	// RFC 2845 §4.3: response data is hashed exactly as received, with its own ID intact.
+	h.Write(payloadWithoutTSIG)
+
+	writeTSIGVariables(h, rec.Name, rec.Algorithm, rec.TimeSigned, rec.Fudge, rec.Error, rec.OtherData)
+
+	expectedMAC := h.Sum(nil)
+	if !hmac.Equal(expectedMAC, rec.MAC) {
+		return dns.TSIGErrBadSig, ErrBadSignature
+	}
+
+	return 0, nil
+}

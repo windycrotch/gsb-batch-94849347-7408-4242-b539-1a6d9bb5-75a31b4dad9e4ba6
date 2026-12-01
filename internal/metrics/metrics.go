@@ -99,6 +99,11 @@ type Metrics struct {
 	tsigBadAlgo atomic.Uint64
 	tsigOther   atomic.Uint64
 
+	// tsigSignFailures counts failures while signing outbound responses. It is deliberately
+	// independent of the inbound TSIG verification counters above: a signing failure never
+	// increments badsig/badkey/badtime and a verification failure never increments this one.
+	tsigSignFailures atomic.Uint64
+
 	rfc2136Success  atomic.Uint64
 	rfc2136Rejected atomic.Uint64
 
@@ -504,6 +509,24 @@ func (m *Metrics) TSIGRequests(status string) uint64 {
 	default:
 		return m.tsigOther.Load()
 	}
+}
+
+// IncTSIGSignFailure increments the counter for failures encountered while appending a TSIG
+// signature to an outbound response. Signing failures are tracked separately from inbound
+// request verification outcomes so the two accounting streams can never pollute each other.
+func (m *Metrics) IncTSIGSignFailure() {
+	if m == nil {
+		return
+	}
+	m.tsigSignFailures.Add(1)
+}
+
+// TSIGSignFailures returns the total outbound TSIG response signing failures.
+func (m *Metrics) TSIGSignFailures() uint64 {
+	if m == nil {
+		return 0
+	}
+	return m.tsigSignFailures.Load()
 }
 
 // IncRFC2136 increments the counter for RFC 2136 dynamic updates by status.
@@ -991,6 +1014,10 @@ func (m *Metrics) WriteTo(w io.Writer) (int64, error) {
 	buf = strconv.AppendUint(buf, m.tsigBadAlgo.Load(), 10)
 	buf = append(buf, "\nkdns_tsig_requests_total{status=\"other\"} "...)
 	buf = strconv.AppendUint(buf, m.tsigOther.Load(), 10)
+	buf = append(buf, "\n\n"...)
+
+	buf = append(buf, "# HELP kdns_tsig_sign_failures_total Total failures while signing outbound TSIG responses\n# TYPE kdns_tsig_sign_failures_total counter\nkdns_tsig_sign_failures_total "...)
+	buf = strconv.AppendUint(buf, m.tsigSignFailures.Load(), 10)
 	buf = append(buf, "\n\n"...)
 
 	buf = append(buf, "# HELP kdns_rfc2136_updates_total Total RFC 2136 dynamic updates processed by outcome\n# TYPE kdns_rfc2136_updates_total counter\nkdns_rfc2136_updates_total{status=\"success\"} "...)

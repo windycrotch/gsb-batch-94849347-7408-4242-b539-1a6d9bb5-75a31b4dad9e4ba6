@@ -20,6 +20,7 @@ import (
 
 	"github.com/aoliveti/kdns/internal/dns"
 	"github.com/aoliveti/kdns/internal/rrl"
+	"github.com/aoliveti/kdns/internal/tsig"
 )
 
 // Start opens network sockets and begins accepting incoming DNS traffic on configured protocols.
@@ -141,14 +142,20 @@ func (s *Server) serveUDP(ctx context.Context, conn *net.UDPConn) {
 	}
 }
 
-func (s *Server) handleUDPQuery(ctx context.Context, conn *net.UDPConn, remote net.Addr, queryBytes []byte) error {
+// udpResponseWriter is the write-side contract the UDP query handler needs. Both
+// *net.UDPConn in production and in-memory test doubles satisfy it.
+type udpResponseWriter interface {
+	WriteTo(p []byte, addr net.Addr) (n int, err error)
+}
+
+func (s *Server) handleUDPQuery(ctx context.Context, conn udpResponseWriter, remote net.Addr, queryBytes []byte) error {
 	s.metrics.IncQueriesUDP()
 	s.metrics.AddBytesInUDP(uint64(len(queryBytes)))
 
 	buf := s.udpPool.Get().(*[]byte)
 	defer s.udpPool.Put(buf)
 
-	written, qName, rCode, err := s.resolve(queryBytes, *buf, dns.MaxUDPSize)
+	written, qName, rCode, signState, err := s.resolveAuthenticated(queryBytes, *buf, dns.MaxUDPSize)
 	if err != nil {
 		if errors.Is(err, ErrResponsePacket) || errors.Is(err, ErrMalformedQuery) {
 			return nil
@@ -176,7 +183,7 @@ func (s *Server) handleUDPQuery(ctx context.Context, conn *net.UDPConn, remote n
 				return nil
 			}
 			s.metrics.IncRRLSlip()
-			written = dns.TruncateToSlip(*buf, written)
+			written = s.applySlipResponse(*buf, written, signState)
 		}
 	}
 
@@ -189,6 +196,38 @@ func (s *Server) handleUDPQuery(ctx context.Context, conn *net.UDPConn, remote n
 	}
 
 	return nil
+}
+
+// applySlipResponse rewrites an RRL slip (TC=1, question-only) packet in place and guarantees
+// that whatever is transmitted is cryptographically self-consistent.
+//
+// The pre-slip signature (if any) authenticated the full answer-bearing message and therefore
+// cannot survive truncation. After dns.TruncateToSlip produces the final header counts, TC bit
+// and question section, the slip bytes are either re-signed — so the new MAC covers exactly the
+// bytes written to the socket — or emitted with no TSIG record at all. The two representations
+// are never mixed. All state comes from the request-scoped signState, and the underlying buffer
+// is request-exclusive for the lifetime of this handler, so concurrent UDP queries can neither
+// exchange signatures nor observe each other's truncated bytes.
+func (s *Server) applySlipResponse(buf []byte, written int, signState tsigSignState) int {
+	slipLen := dns.TruncateToSlip(buf, written)
+
+	if !signState.present {
+		return slipLen
+	}
+
+	// The slip message is a distinct, finalized wire message: sign its exact bytes. Reusing the
+	// request MAC and key preserves the RFC 2845 response-MAC chaining semantics.
+	signedLen, signErr := tsig.SignFinal(buf, slipLen, slipLen, signState.reqMAC, signState.key, signState.errCode, time.Now())
+	if signErr != nil {
+		// Explicitly unsigned slip: the truncated header already reports zero additional RRs.
+		s.metrics.IncTSIGSignFailure()
+		s.logger.Error("failed to re-sign truncated TSIG response; emitting unsigned slip",
+			slog.String("key", signState.key.Name),
+			slog.Any("error", signErr),
+		)
+		return slipLen
+	}
+	return signedLen
 }
 
 func (s *Server) serveTCP(ctx context.Context, listener net.Listener, proto string) {

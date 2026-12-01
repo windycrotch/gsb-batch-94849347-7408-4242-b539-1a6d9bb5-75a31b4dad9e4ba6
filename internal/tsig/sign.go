@@ -14,10 +14,41 @@ import (
 
 // Sign appends an authenticated TSIG signature RR to a DNS response buffer and updates ARCount.
 func Sign(respBuf []byte, respLen int, reqMAC []byte, key Key, tsigErr uint16, now time.Time) (int, error) {
+	return signAt(respBuf, respLen, respLen, reqMAC, key, tsigErr, now)
+}
+
+// SignFinal authenticates a fully finalized DNS wire message and appends its TSIG record.
+//
+// Unlike Sign, which assumes the signature is appended immediately after the signed bytes,
+// SignFinal supports messages whose wire layout was finalized before signing (for example an
+// RRL slip response truncated in place, where the end of the message precedes stale bytes left
+// in the buffer). The HMAC always covers exactly respBuf[:signedLen] — the actual bytes that
+// will be transmitted — while the TSIG RR is written starting at writeOffset.
+//
+// ARCount in the finalized header is incremented by one, every byte between the end of the
+// signed message and the TSIG record (plus the unused capacity beyond the new end) is zeroed,
+// guaranteeing that no residual bytes from a previously pooled buffer can reach the wire or
+// influence a subsequent parse. On error the buffer content beyond signedLen must be
+// considered undefined; callers must discard any earlier signature instead of transmitting it.
+func SignFinal(respBuf []byte, signedLen, writeOffset int, reqMAC []byte, key Key, tsigErr uint16, now time.Time) (int, error) {
+	if signedLen < 0 || writeOffset < signedLen || writeOffset > len(respBuf) {
+		return signedLen, fmt.Errorf("tsig: invalid signing offsets signedLen=%d writeOffset=%d bufLen=%d", signedLen, writeOffset, len(respBuf))
+	}
+	return signAt(respBuf, signedLen, writeOffset, reqMAC, key, tsigErr, now)
+}
+
+// signAt computes the RFC 2845 response MAC over respBuf[:signedLen] and serializes the TSIG
+// pseudo-record at respBuf[writeOffset:]. The two offsets differ only when stale bytes occupy
+// the gap (see SignFinal); Sign always passes equal values.
+func signAt(respBuf []byte, signedLen, writeOffset int, reqMAC []byte, key Key, tsigErr uint16, now time.Time) (int, error) {
+	if signedLen < headerSize {
+		return signedLen, fmt.Errorf("tsig: signed payload too short: %d bytes", signedLen)
+	}
+
 	algo := CanonicalAlgorithm(key.Algorithm)
 	h, err := newHasher(algo, key.Secret)
 	if err != nil {
-		return respLen, err
+		return signedLen, err
 	}
 
 	nowSec := max(now.Unix(), 0)
@@ -32,7 +63,7 @@ func Sign(respBuf []byte, respLen int, reqMAC []byte, key Key, tsigErr uint16, n
 		h.Write(reqMAC)
 	}
 
-	h.Write(respBuf[:respLen])
+	h.Write(respBuf[:signedLen])
 
 	var otherData []byte
 	if tsigErr == dns.TSIGErrBadTime {
@@ -46,17 +77,22 @@ func Sign(respBuf []byte, respLen int, reqMAC []byte, key Key, tsigErr uint16, n
 
 	mac := h.Sum(nil)
 
-	offset := respLen
 	keyWire := dns.EncodeDomainName(keyName)
 	algoWire := dns.EncodeDomainName(algo)
 
 	rdataLen := len(algoWire) + 6 + 2 + 2 + len(mac) + 2 + 2 + 2 + len(otherData)
 	totalRRLen := len(keyWire) + 2 + 2 + 4 + 2 + rdataLen
 
-	if offset+totalRRLen > cap(respBuf) && offset+totalRRLen > len(respBuf) {
-		return respLen, fmt.Errorf("insufficient buffer space for TSIG response: needed %d", offset+totalRRLen)
+	if writeOffset+totalRRLen > len(respBuf) {
+		return signedLen, fmt.Errorf("insufficient buffer space for TSIG response: needed %d, capacity %d", writeOffset+totalRRLen, len(respBuf))
 	}
 
+	// Erase any stale bytes between the finalized message and the new record (the gap created
+	// when a previously longer packet was truncated in place), the record area itself, and the
+	// full trailing capacity, so a reused pooled buffer can never leak previous-packet octets.
+	clear(respBuf[signedLen:])
+
+	offset := writeOffset
 	copy(respBuf[offset:], keyWire)
 	offset += len(keyWire)
 
@@ -101,6 +137,10 @@ func Sign(respBuf []byte, respLen int, reqMAC []byte, key Key, tsigErr uint16, n
 		offset += len(otherData)
 	}
 
+	// Zero any unused tail beyond the record so the pooled buffer carries no residue at all.
+	clear(respBuf[offset:])
+
+	// The TSIG RR belongs to the Additional section of the message that was actually hashed.
 	arCount := binary.BigEndian.Uint16(respBuf[10:12])
 	binary.BigEndian.PutUint16(respBuf[10:12], arCount+1)
 

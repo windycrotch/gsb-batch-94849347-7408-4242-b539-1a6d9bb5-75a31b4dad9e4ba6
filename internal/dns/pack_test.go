@@ -531,4 +531,57 @@ func TestTruncateToSlip_Behavior(t *testing.T) {
 		shortBuf := make([]byte, 8)
 		assert.Equal(t, 8, TruncateToSlip(shortBuf, 8))
 	})
+
+	t.Run("TSIGSignedResponse_StripsRecordAndScrubsResidue", func(t *testing.T) {
+		t.Parallel()
+
+		msg := Message{
+			Header: Header{ID: 0xABCD},
+			Questions: []Question{
+				{Name: "example.com", Type: TypeA, Class: ClassIN},
+			},
+		}
+
+		res := Result{
+			RCode: RCodeSuccess,
+			Answer: RRSet{
+				Type:  TypeA,
+				Class: ClassIN,
+				TTL:   300,
+				RData: [][]byte{MustPackRData(TypeA, "93.184.216.34")},
+			},
+		}
+
+		buf := make([]byte, 512)
+		written, err := msg.PackResponse(buf, res, 512)
+		require.NoError(t, err)
+
+		// Simulate a TSIG RR occupying the Additional section: ARCount=1 plus trailing bytes.
+		binary.BigEndian.PutUint16(buf[10:12], 1)
+		tsigTag := []byte{0x07, 't', 's', 'i', 'g', '-', 'k', 'e', 'y', 0x00, 0x00, 0xFA}
+		copy(buf[written:], tsigTag)
+		signedWritten := written + len(tsigTag)
+
+		slipLen := TruncateToSlip(buf, signedWritten)
+		assert.Less(t, slipLen, signedWritten)
+
+		// The slip message must look exactly like an unsigned question-only truncation.
+		assert.NotZero(t, binary.BigEndian.Uint16(buf[2:4])&0x0200)
+		assert.Equal(t, uint16(1), binary.BigEndian.Uint16(buf[4:6]))
+		assert.Equal(t, uint16(0), binary.BigEndian.Uint16(buf[6:8]))
+		assert.Equal(t, uint16(0), binary.BigEndian.Uint16(buf[8:10]))
+		assert.Equal(t, uint16(0), binary.BigEndian.Uint16(buf[10:12]))
+
+		// Every byte beyond the slip message inside the previously occupied range is zeroed.
+		for _, b := range buf[slipLen:signedWritten] {
+			assert.Zero(t, b)
+		}
+
+		// The question section still parses and the ID survives.
+		var slipMsg Message
+		require.NoError(t, slipMsg.Unpack(buf[:slipLen]))
+		assert.Equal(t, uint16(0xABCD), slipMsg.Header.ID)
+		require.Len(t, slipMsg.Questions, 1)
+		assert.Equal(t, "example.com", slipMsg.Questions[0].Name)
+	})
 }

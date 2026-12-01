@@ -148,6 +148,25 @@ func TestMetrics_DNSSECAndTSIGCounters(t *testing.T) {
 		assert.Equal(t, uint64(1), m.RFC2136Updates("success"))
 		assert.Equal(t, uint64(1), m.RFC2136Updates("rejected"))
 	})
+
+	t.Run("TSIGSignFailureIsIndependentStream", func(t *testing.T) {
+		t.Parallel()
+		m := New()
+
+		// Verification outcomes and signing failures must never cross-pollute.
+		m.IncTSIG("badsig")
+		m.IncTSIGSignFailure()
+		m.IncTSIGSignFailure()
+
+		assert.Equal(t, uint64(1), m.TSIGRequests("badsig"))
+		assert.Equal(t, uint64(0), m.TSIGRequests("ok"))
+		assert.Equal(t, uint64(2), m.TSIGSignFailures())
+
+		// A nil metrics receiver must be safe like every other method.
+		var nilM *Metrics
+		nilM.IncTSIGSignFailure()
+		assert.Equal(t, uint64(0), nilM.TSIGSignFailures())
+	})
 }
 
 func TestMetrics_RRLAndClusterCounters(t *testing.T) {
@@ -206,6 +225,7 @@ func TestMetrics_WriteTo(t *testing.T) {
 	m.IncQueriesUDP()
 	m.IncResponses(dns.RCodeSuccess)
 	m.SetDomains(100)
+	m.IncTSIGSignFailure()
 
 	var buf bytes.Buffer
 	n, err := m.WriteTo(&buf)
@@ -220,6 +240,7 @@ func TestMetrics_WriteTo(t *testing.T) {
 	assert.Contains(t, out, `kdns_queries_total{proto="dot"} 0`)
 	assert.Contains(t, out, `kdns_queries_total{proto="doh"} 0`)
 	assert.Contains(t, out, "kdns_domains_total 100")
+	assert.Contains(t, out, "kdns_tsig_sign_failures_total 1")
 
 	// Verify Prometheus comment headers
 	assert.True(t, strings.Contains(out, "# HELP kdns_queries_total"))

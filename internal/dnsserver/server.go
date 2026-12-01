@@ -57,6 +57,7 @@ type metricsCollector interface {
 	IncDNSSECSignatures()
 	IncDNSSECQueries()
 	IncTSIG(status string)
+	IncTSIGSignFailure()
 	IncRFC2136(status string)
 	AddBytesInUDP(n uint64)
 	AddBytesInTCP(n uint64)
@@ -80,6 +81,7 @@ func (nopCollector) IncRRLSlip()            {}
 func (nopCollector) IncDNSSECSignatures()   {}
 func (nopCollector) IncDNSSECQueries()      {}
 func (nopCollector) IncTSIG(string)         {}
+func (nopCollector) IncTSIGSignFailure()    {}
 func (nopCollector) IncRFC2136(string)      {}
 func (nopCollector) AddBytesInUDP(uint64)   {}
 func (nopCollector) AddBytesInTCP(uint64)   {}

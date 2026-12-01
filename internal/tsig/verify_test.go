@@ -248,3 +248,101 @@ func TestVerify_FudgeWindowSuccess(t *testing.T) {
 	require.NoError(t, err)
 	assert.Zero(t, tsigErr)
 }
+
+func TestTSIG_VerifyResponse_RoundTrip(t *testing.T) {
+	t.Parallel()
+
+	key := Key{
+		Name:      "resp-key.",
+		Algorithm: HMACSHA256,
+		Secret:    []byte("response-secret"),
+	}
+	now := time.Now()
+
+	// Build a signed query to obtain the request MAC that response chaining requires.
+	queryWire := buildSignedQuery(t, "example.com", dns.TypeA, key, now)
+	reqRec, _, err := Extract(queryWire)
+	require.NoError(t, err)
+	require.NotNil(t, reqRec)
+
+	var respBuf [4096]byte
+	// A TC=1 slip-style response whose ID deliberately differs from the request ID.
+	finalLen := buildResponseForTest(respBuf[:], 0xBEEF, true, "example.com")
+
+	signedLen, err := Sign(respBuf[:], finalLen, reqRec.MAC, key, 0, now)
+	require.NoError(t, err)
+
+	respRec, unsignedResp, err := Extract(respBuf[:signedLen])
+	require.NoError(t, err)
+	require.NotNil(t, respRec)
+	assert.Equal(t, uint16(0xBEEF), binary.BigEndian.Uint16(unsignedResp[0:2]))
+
+	t.Run("AcceptsValidResponseWithRequestMAC", func(t *testing.T) {
+		t.Parallel()
+		code, verifyErr := VerifyResponse(unsignedResp, reqRec.MAC, respRec, key, now)
+		require.NoError(t, verifyErr)
+		assert.Zero(t, code)
+	})
+
+	t.Run("HashesResponseIDVerbatim_NoOriginalIDSubstitution", func(t *testing.T) {
+		t.Parallel()
+		// The request-side verifier would restore OriginalID and must therefore reject the
+		// response whenever response and request IDs differ.
+		_, verifyErr := Verify(unsignedResp, respRec, key, now)
+		assert.ErrorIs(t, verifyErr, ErrBadSignature)
+
+		// And mutating the response wire ID without re-signing breaks response verification too.
+		tampered := append([]byte(nil), unsignedResp...)
+		binary.BigEndian.PutUint16(tampered[0:2], 0x0000)
+		code, verifyErr := VerifyResponse(tampered, reqRec.MAC, respRec, key, now)
+		assert.ErrorIs(t, verifyErr, ErrBadSignature)
+		assert.Equal(t, dns.TSIGErrBadSig, code)
+	})
+
+	t.Run("RejectsWrongRequestMAC", func(t *testing.T) {
+		t.Parallel()
+		code, verifyErr := VerifyResponse(unsignedResp, []byte("not-the-request-mac"), respRec, key, now)
+		assert.ErrorIs(t, verifyErr, ErrBadSignature)
+		assert.Equal(t, dns.TSIGErrBadSig, code)
+	})
+
+	t.Run("RejectsSkewedTimestamp", func(t *testing.T) {
+		t.Parallel()
+		code, verifyErr := VerifyResponse(unsignedResp, reqRec.MAC, respRec, key, now.Add(20*time.Minute))
+		assert.ErrorIs(t, verifyErr, ErrBadTime)
+		assert.Equal(t, dns.TSIGErrBadTime, code)
+	})
+
+	t.Run("RejectsUnknownKeyAndBadAlgorithm", func(t *testing.T) {
+		t.Parallel()
+		otherKey := Key{Name: "other.", Algorithm: HMACSHA256, Secret: key.Secret}
+		code, verifyErr := VerifyResponse(unsignedResp, reqRec.MAC, respRec, otherKey, now)
+		assert.ErrorIs(t, verifyErr, ErrBadKey)
+		assert.Equal(t, dns.TSIGErrBadKey, code)
+
+		badAlgo := Key{Name: key.Name, Algorithm: HMACSHA512, Secret: key.Secret}
+		code, verifyErr = VerifyResponse(unsignedResp, reqRec.MAC, respRec, badAlgo, now)
+		assert.ErrorIs(t, verifyErr, ErrBadAlgorithm)
+		assert.Equal(t, dns.TSIGErrBadAlg, code)
+	})
+}
+
+// buildResponseForTest serializes a question-only response into buf and returns its length.
+func buildResponseForTest(buf []byte, id uint16, tc bool, name string) int {
+	binary.BigEndian.PutUint16(buf[0:2], id)
+	flags := uint16(0x8400)
+	if tc {
+		flags |= 0x0200
+	}
+	binary.BigEndian.PutUint16(buf[2:4], flags)
+	binary.BigEndian.PutUint16(buf[4:6], 1)
+	offset := 12
+	qWire := dns.EncodeDomainName(name)
+	copy(buf[offset:], qWire)
+	offset += len(qWire)
+	binary.BigEndian.PutUint16(buf[offset:offset+2], uint16(dns.TypeA))
+	offset += 2
+	binary.BigEndian.PutUint16(buf[offset:offset+2], uint16(dns.ClassIN))
+	offset += 2
+	return offset
+}
