@@ -274,6 +274,11 @@ func (self *ConnClient) Read(c *ChunkStream) (err error) {
 	return self.conn.Read(c)
 }
 
+// Flush sends any buffered chunk data immediately.
+func (self *ConnClient) Flush() error {
+	return self.conn.Flush()
+}
+
 func (self *ConnClient) GetInfo() (app string, name string, url string) {
 	app = self.app
 	name = self.title

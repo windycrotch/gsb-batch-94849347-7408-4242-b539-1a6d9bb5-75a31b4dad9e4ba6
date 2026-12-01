@@ -3,6 +3,7 @@ package cache
 import (
 	"bytes"
 	"log"
+	"sync"
 
 	"sheepbao.com/media/av"
 
@@ -25,7 +26,11 @@ func init() {
 	setFrameFrame = b.Bytes()
 }
 
+// SpecialCache keeps the latest single packet of a given kind (metadata,
+// video/audio sequence header). It is safe for concurrent use: a reconnecting
+// publisher and the transport goroutine can read/write it at the same time.
 type SpecialCache struct {
+	lock sync.RWMutex
 	full bool
 	p    av.Packet
 }
@@ -35,13 +40,19 @@ func NewSpecialCache() *SpecialCache {
 }
 
 func (self *SpecialCache) Write(p av.Packet) {
+	self.lock.Lock()
 	self.p = p
 	self.full = true
+	self.lock.Unlock()
 }
 
 func (self *SpecialCache) Send(w av.WriteCloser) error {
+	self.lock.RLock()
 	if !self.full {
+		self.lock.RUnlock()
 		return nil
 	}
-	return w.Write(self.p)
+	p := self.p
+	self.lock.RUnlock()
+	return w.Write(p)
 }

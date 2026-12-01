@@ -2,32 +2,89 @@ package rtmp
 
 import (
 	"net"
+	"net/url"
+	"strings"
+	"sync"
 	"time"
 
+	"sheepbao.com/glog"
 	"sheepbao.com/media/av"
 	"sheepbao.com/media/container/flv"
 	"sheepbao.com/media/protocol/rtmp/core"
 	"sheepbao.com/media/utils/uid"
 
-	"net/url"
-
-	"strings"
-
-	"errors"
-
 	"flag"
-
-	"sheepbao.com/glog"
 )
 
 const (
 	maxQueueNum = 1024
+	// pruneKeepWatermark leaves this much head room in the queue after a prune.
+	pruneKeepWatermark = maxQueueNum / 2
 )
 
 var (
 	readTimeout  = flag.Int("readTimeout", 10, "read time out")
 	writeTimeout = flag.Int("writeTimeout", 10, "write time out")
 )
+
+// mustKeepPacket reports whether a packet is required for decoding and must
+// survive a backlog prune:
+//   - video sequence header (SPS/PPS config)
+//   - video key frames
+//   - AAC audio sequence header (audio config)
+//
+// Keeping every such packet guarantees that after a prune the decoder still has
+// its codec config and at least one key frame in the queue, so the picture can
+// always recover instead of freezing forever.
+func mustKeepPacket(p av.Packet) bool {
+	if vh, ok := p.Header.(av.VideoPacketHeader); ok && p.IsVideo {
+		return vh.IsSeq() || vh.IsKeyFrame()
+	}
+	if ah, ok := p.Header.(av.AudioPacketHeader); ok && p.IsAudio {
+		return ah.SoundFormat() == av.SOUND_AAC && ah.AACPacketType() == av.AAC_SEQHDR
+	}
+	return false
+}
+
+// PrunePacketQueue drains a full-ish player queue and re-enqueues only the
+// packets needed to keep the stream decodable. It is concurrency safe: other
+// goroutines may keep writing while the drain runs, and the queue is never
+// closed here, so a write racing with Close cannot panic on a closed channel.
+//
+// Worst case the queue briefly holds its original capacity plus the packets we
+// re-enqueue one by one; every re-enqueue uses a non-blocking send, so a queue
+// that filled again simply drops the surplus instead of blocking.
+func PrunePacketQueue(q chan av.Packet, info av.Info) {
+	glog.Errorf("[%v] packet queue full, prune backlog", info)
+	drained := make([]av.Packet, 0, len(q))
+	for {
+		select {
+		case p, ok := <-q:
+			if !ok {
+				return
+			}
+			drained = append(drained, p)
+		default:
+			goto refill
+		}
+	}
+refill:
+	kept, dropped := 0, 0
+	for _, p := range drained {
+		if len(q) >= pruneKeepWatermark || !mustKeepPacket(p) {
+			dropped++
+			continue
+		}
+		select {
+		case q <- p:
+			kept++
+		default:
+			dropped++
+		}
+	}
+	glog.Infof("[%v] backlog pruned: dropped=%d kept=%d queueLen=%d",
+		info, dropped, kept, len(q))
+}
 
 type Client struct {
 	handler av.Handler
@@ -124,6 +181,11 @@ func (self *Server) handleConn(conn *core.Conn) error {
 		}
 	} else {
 		writer := NewVirWriter(connServer)
+		if rs, ok := self.handler.(*RtmpStream); ok {
+			writer.onClose = func() {
+				rs.RemoveWriter(writer.Info())
+			}
+		}
 		glog.Infof("new player: %+v", writer.Info())
 		self.handler.HandleWriter(writer)
 	}
@@ -142,12 +204,24 @@ type StreamReadWriteCloser interface {
 	Read(c *core.ChunkStream) error
 }
 
+// VirWriter is one RTMP player write end. Concurrency contract:
+//   - packetQueue is never closed (shutdown is signalled through doneChan),
+//     so a Write racing with Close cannot panic on a closed channel;
+//   - closeOnce makes Close idempotent against the reader loop, the sender
+//     loop, the stream reaper and the transport loop;
+//   - the closed flag is guarded by closeMu and checked before every enqueue.
 type VirWriter struct {
-	Uid    string
-	closed bool
+	Uid string
 	av.RWBaser
 	conn        StreamReadWriteCloser
 	packetQueue chan av.Packet
+	doneChan    chan struct{}
+	closeOnce   sync.Once
+	closeMu     sync.RWMutex
+	closed      bool
+	// onClose, when set, is invoked once when Close runs; the RTMP server uses
+	// it to detach the player from the stream immediately on disconnect.
+	onClose func()
 }
 
 func NewVirWriter(conn StreamReadWriteCloser) *VirWriter {
@@ -156,12 +230,14 @@ func NewVirWriter(conn StreamReadWriteCloser) *VirWriter {
 		conn:        conn,
 		RWBaser:     av.NewRWBaser(time.Second * time.Duration(*writeTimeout)),
 		packetQueue: make(chan av.Packet, maxQueueNum),
+		doneChan:    make(chan struct{}),
 	}
 	go ret.Check()
 	go func() {
 		err := ret.SendPacket()
 		if err != nil {
 			glog.Errorln("send packet error: ", err)
+			ret.Close(err)
 		}
 	}()
 	return ret
@@ -177,56 +253,40 @@ func (self *VirWriter) Check() {
 	}
 }
 
-func (self *VirWriter) DropPacket(pktQue chan av.Packet, info av.Info) {
-	glog.Errorf("[%v] packet queue max!!!", info)
-	for i := 0; i < maxQueueNum-84; i++ {
-		tmpPkt, ok := <-pktQue
-		if ok {
-			// try to don't drop audio
-			if tmpPkt.IsAudio {
-				if len(pktQue) > maxQueueNum-2 {
-					glog.Infoln("drop audio pkt")
-					<-pktQue
-				} else {
-					pktQue <- tmpPkt
-				}
-			}
-
-			if tmpPkt.IsVideo {
-				videoPkt, ok := tmpPkt.Header.(av.VideoPacketHeader)
-				// dont't drop sps config and dont't drop key frame
-				if ok && (videoPkt.IsSeq() || videoPkt.IsKeyFrame()) {
-					pktQue <- tmpPkt
-				}
-				if len(pktQue) > maxQueueNum-10 {
-					glog.Infoln("drop video pkt")
-					<-pktQue
-				}
-			}
-		}
-	}
-	glog.Infoln("packet queue len: ", len(pktQue))
-}
-
-//
+// Write enqueues one packet for the player. When the player is too slow and the
+// queue backs up, the backlog is pruned while preserving codec config and key
+// frames; it never writes into a closed channel.
 func (self *VirWriter) Write(p av.Packet) error {
-	if !self.closed {
-		if len(self.packetQueue) >= maxQueueNum-24 {
-			self.DropPacket(self.packetQueue, self.Info())
-		} else {
-			self.packetQueue <- p
-		}
-		return nil
+	self.closeMu.RLock()
+	if self.closed {
+		self.closeMu.RUnlock()
+		return ErrClosed
+	}
+	if len(self.packetQueue) >= maxQueueNum-24 {
+		self.closeMu.RUnlock()
+		PrunePacketQueue(self.packetQueue, self.Info())
 	} else {
-		return errors.New("closed")
+		self.closeMu.RUnlock()
+	}
+
+	select {
+	case <-self.doneChan:
+		return ErrClosed
+	case self.packetQueue <- p:
+		return nil
 	}
 }
 
 func (self *VirWriter) SendPacket() error {
 	var cs core.ChunkStream
 	for {
-		p, ok := <-self.packetQueue
-		if ok {
+		select {
+		case <-self.doneChan:
+			return ErrClosed
+		case p, ok := <-self.packetQueue:
+			if !ok {
+				return ErrClosed
+			}
 			cs.Data = p.Data
 			cs.Length = uint32(len(p.Data))
 			cs.StreamID = 1
@@ -245,17 +305,11 @@ func (self *VirWriter) SendPacket() error {
 
 			self.SetPreTime()
 			self.RecTimeStamp(cs.Timestamp, cs.TypeID)
-			err := self.conn.Write(cs)
-			if err != nil {
-				self.closed = true
+			if err := self.conn.Write(cs); err != nil {
 				return err
 			}
-		} else {
-			return errors.New("closed")
 		}
-
 	}
-	return nil
 }
 
 func (self *VirWriter) Info() (ret av.Info) {
@@ -272,12 +326,17 @@ func (self *VirWriter) Info() (ret av.Info) {
 }
 
 func (self *VirWriter) Close(err error) {
-	glog.Infoln("player ", self.Info(), "closed: "+err.Error())
-	if !self.closed {
-		close(self.packetQueue)
-	}
-	self.closed = true
-	self.conn.Close(err)
+	self.closeOnce.Do(func() {
+		glog.Infoln("player ", self.Info(), "closed: "+err.Error())
+		self.closeMu.Lock()
+		self.closed = true
+		close(self.doneChan)
+		self.closeMu.Unlock()
+		self.conn.Close(err)
+		if self.onClose != nil {
+			self.onClose()
+		}
+	})
 }
 
 type VirReader struct {

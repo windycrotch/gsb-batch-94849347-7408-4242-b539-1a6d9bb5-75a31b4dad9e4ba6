@@ -2,6 +2,7 @@ package cache
 
 import (
 	"errors"
+	"sync"
 
 	"sheepbao.com/media/av"
 )
@@ -50,6 +51,7 @@ func (self *array) send(w av.WriteCloser) error {
 }
 
 type GopCache struct {
+	lock      sync.RWMutex
 	start     bool
 	num       int
 	count     int
@@ -92,6 +94,8 @@ func (self *GopCache) Write(p av.Packet) {
 			ok = true
 		}
 	}
+	self.lock.Lock()
+	defer self.lock.Unlock()
 	if ok || self.start {
 		self.start = true
 		self.writeToArray(p, ok)
@@ -116,5 +120,7 @@ func (self *GopCache) sendTo(w av.WriteCloser) error {
 }
 
 func (self *GopCache) Send(w av.WriteCloser) error {
+	self.lock.RLock()
+	defer self.lock.RUnlock()
 	return self.sendTo(w)
 }

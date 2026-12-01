@@ -2,12 +2,12 @@ package httpflv
 
 import (
 	"encoding/json"
+	"errors"
 	"net"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
-
-	"errors"
 
 	"sheepbao.com/glog"
 	"sheepbao.com/media/av"
@@ -108,6 +108,14 @@ func (self *Server) handleConn(w http.ResponseWriter, r *http.Request) {
 
 	self.handler.HandleWriter(writer)
 	writer.Wait()
+	// Release the write end from the stream on every exit path (client
+	// disconnect, publisher close, reaper timeout). Close is idempotent and
+	// the map removal is idempotent too.
+	writer.Close(errors.New("http-flv connection closed"))
+	if rs, ok := self.handler.(*rtmp.RtmpStream); ok {
+		rs.RemoveWriter(writer.Info())
+	}
+	glog.Infoln("http-flv connection done: ", writer.Info())
 }
 
 const (
@@ -115,15 +123,28 @@ const (
 	maxQueueNum = 1024
 )
 
+// FLVWriter is one HTTP-FLV player write end. It shares the same concurrency
+// contract as rtmp.VirWriter: packetQueue is never closed (shutdown goes
+// through closedChan), Close is idempotent via closeOnce, and backlog pruning
+// always preserves codec config and key frames.
 type FLVWriter struct {
 	Uid string
 	av.RWBaser
 	app, title, url string
 	buf             []byte
-	closed          bool
-	closedChan      chan struct{}
 	ctx             http.ResponseWriter
 	packetQueue     chan av.Packet
+	closedChan      chan struct{}
+	// senderDone is closed once the SendPacket goroutine has fully stopped.
+	// The HTTP handler waits on it before returning, so net/http never flushes
+	// or recycles the ResponseWriter while the sender goroutine is still
+	// writing to it (concurrent ResponseWriter use is illegal).
+	senderDone chan struct{}
+	// writeMu serializes every write to the underlying ResponseWriter.
+	writeMu   sync.Mutex
+	closeOnce sync.Once
+	closeMu   sync.RWMutex
+	closed    bool
 }
 
 func NewFLVWriter(app, title, url string, ctx http.ResponseWriter) *FLVWriter {
@@ -135,75 +156,57 @@ func NewFLVWriter(app, title, url string, ctx http.ResponseWriter) *FLVWriter {
 		ctx:         ctx,
 		RWBaser:     av.NewRWBaser(time.Second * 10),
 		closedChan:  make(chan struct{}),
+		senderDone:  make(chan struct{}),
 		buf:         make([]byte, headerLen),
 		packetQueue: make(chan av.Packet, maxQueueNum),
 	}
 
+	ret.writeMu.Lock()
 	ret.ctx.Write([]byte{0x46, 0x4c, 0x56, 0x01, 0x05, 0x00, 0x00, 0x00, 0x09})
 	pio.PutI32BE(ret.buf[:4], 0)
 	ret.ctx.Write(ret.buf[:4])
+	ret.writeMu.Unlock()
 	go func() {
+		defer close(ret.senderDone)
 		err := ret.SendPacket()
 		if err != nil {
 			glog.Errorln("SendPacket error:", err)
-			ret.closed = true
+			ret.Close(err)
 		}
 	}()
 	return ret
 }
 
-func (self *FLVWriter) DropPacket(pktQue chan av.Packet, info av.Info) {
-	glog.Errorf("[%v] packet queue max!!!", info)
-	for i := 0; i < maxQueueNum-84; i++ {
-		tmpPkt, ok := <-pktQue
-		if ok {
-			// try to don't drop audio
-			if tmpPkt.IsAudio {
-				glog.Infoln("insert audio to queue")
-				if len(pktQue) > maxQueueNum-2 {
-					<-pktQue
-				} else {
-					pktQue <- tmpPkt
-				}
-			}
-
-			if tmpPkt.IsVideo {
-				videoPkt, _ := tmpPkt.Header.(av.VideoPacketHeader)
-				if len(pktQue) > maxQueueNum-10 {
-					<-pktQue
-				}
-				// dont't drop sps config and dont't drop key frame
-				if videoPkt.IsSeq() || videoPkt.IsKeyFrame() {
-					glog.Infoln("insert keyframe to queue")
-					pktQue <- tmpPkt
-				}
-			}
-
-		}
-
-	}
-	glog.Infoln("packet queue len: ", len(pktQue))
-}
-
 func (self *FLVWriter) Write(p av.Packet) error {
-	if !self.closed {
-		if len(self.packetQueue) >= maxQueueNum-24 {
-			self.DropPacket(self.packetQueue, self.Info())
-		} else {
-			self.packetQueue <- p
-		}
-		return nil
+	self.closeMu.RLock()
+	if self.closed {
+		self.closeMu.RUnlock()
+		return rtmp.ErrClosed
+	}
+	if len(self.packetQueue) >= maxQueueNum-24 {
+		self.closeMu.RUnlock()
+		rtmp.PrunePacketQueue(self.packetQueue, self.Info())
 	} else {
-		return errors.New("closed")
+		self.closeMu.RUnlock()
 	}
 
+	select {
+	case <-self.closedChan:
+		return rtmp.ErrClosed
+	case self.packetQueue <- p:
+		return nil
+	}
 }
 
-// func (self *FLVWriter) Write(p av.Packet) error {
 func (self *FLVWriter) SendPacket() error {
 	for {
-		p, ok := <-self.packetQueue
-		if ok {
+		select {
+		case <-self.closedChan:
+			return rtmp.ErrClosed
+		case p, ok := <-self.packetQueue:
+			if !ok {
+				return rtmp.ErrClosed
+			}
 			self.RWBaser.SetPreTime()
 			h := self.buf[:headerLen]
 			typeID := av.TAG_VIDEO
@@ -233,41 +236,45 @@ func (self *FLVWriter) SendPacket() error {
 			pio.PutI24BE(h[4:7], int32(timestampbase))
 			pio.PutU8(h[7:8], uint8(timestampExt))
 
+			// All ResponseWriter access is serialized: the HTTP handler only
+			// returns after this goroutine signals senderDone.
+			self.writeMu.Lock()
 			if _, err := self.ctx.Write(h); err != nil {
+				self.writeMu.Unlock()
 				return err
 			}
 
 			if _, err := self.ctx.Write(p.Data); err != nil {
+				self.writeMu.Unlock()
 				return err
 			}
 
 			pio.PutI32BE(h[:4], int32(preDataLen))
 			if _, err := self.ctx.Write(h[:4]); err != nil {
+				self.writeMu.Unlock()
 				return err
 			}
-		} else {
-			return errors.New("closed")
+			self.writeMu.Unlock()
 		}
-
 	}
-
-	return nil
 }
 
+// Wait blocks until the writer is closed and the sender goroutine has fully
+// stopped touching the ResponseWriter, so the HTTP handler can then safely
+// return control to net/http.
 func (self *FLVWriter) Wait() {
-	select {
-	case <-self.closedChan:
-		return
-	}
+	<-self.closedChan
+	<-self.senderDone
 }
 
-func (self *FLVWriter) Close(error) {
-	glog.Infoln("http flv closed")
-	if !self.closed {
-		close(self.packetQueue)
+func (self *FLVWriter) Close(err error) {
+	self.closeOnce.Do(func() {
+		glog.Infoln("http flv closed: ", err)
+		self.closeMu.Lock()
+		self.closed = true
 		close(self.closedChan)
-	}
-	self.closed = true
+		self.closeMu.Unlock()
+	})
 }
 
 func (self *FLVWriter) Info() (ret av.Info) {
