@@ -106,10 +106,27 @@ func NewDecoder(r io.Reader, opts ...Option) (*Decoder, error) {
 // Reset rebinds the Decoder to a new source and reconfigures it, reusing the
 // internal buffers and the internal decoder's allocations so a consumer that
 // decodes many clips can pool decoders with zero per-stream allocation after
-// warm-up.
+// warm-up. A successful Reset discards every trace of the previous stream: its
+// latched error, any undrained PCM and the end-of-stream flag. A failed Reset
+// (a nil reader, a source with no valid frame, or a rejected raw
+// AudioSpecificConfig) instead latches the failure and clears the old state;
+// Read and WriteTo then return that error on every call until the next
+// successful Reset, rather than silently decoding against the old configuration.
 func (d *Decoder) Reset(r io.Reader, opts ...Option) error {
 	if r == nil {
-		return fmt.Errorf("go-aac/pcm: nil reader")
+		// Latch like every other failed Reset and clear the previous stream's
+		// state first: returning before the reset below would leave the prior
+		// stream's latched error, pending PCM and done flag in place, and a
+		// caller that ignores this error could keep decoding against the old
+		// configuration. With d.err set, Read and WriteTo report it until the
+		// next successful Reset instead.
+		d.buf = d.buf[:0]
+		d.pending = nil
+		d.done = false
+		d.info = Info{}
+		d.raw = false
+		d.err = errors.New("go-aac/pcm: nil reader")
+		return d.err
 	}
 	var c config
 	for _, o := range opts {
