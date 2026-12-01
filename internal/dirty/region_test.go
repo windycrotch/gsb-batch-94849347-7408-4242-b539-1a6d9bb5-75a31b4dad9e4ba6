@@ -119,10 +119,36 @@ func TestTracker_FullRepaint(t *testing.T) {
 
 func TestTracker_FullRepaint_EmptyViewport(t *testing.T) {
 	tr := NewTracker()
-	tr.MarkDirty(geometry.NewRect(0, 0, 10, 10))
+	// No pre-existing dirt and an empty viewport: nothing to cover.
 	tr.FullRepaint(geometry.Rect{})
 	if !tr.IsEmpty() {
-		t.Error("FullRepaint with empty viewport should result in empty tracker")
+		t.Error("FullRepaint with empty viewport and no prior dirt should leave the tracker empty")
+	}
+	if tr.IsFullRepaint() {
+		t.Error("empty FullRepaint should not enter fallback mode when there is nothing to cover")
+	}
+}
+
+// TestTracker_FullRepaint_PreservesPriorDirt verifies that falling back after
+// dirty regions were already collected cannot shrink coverage: the single
+// full-repaint region must contain every previously collected region even
+// when the supplied viewport is empty.
+func TestTracker_FullRepaint_PreservesPriorDirt(t *testing.T) {
+	tr := NewTracker()
+	prior := geometry.NewRect(100, 100, 40, 40)
+	tr.MarkDirty(prior)
+
+	tr.FullRepaint(geometry.Rect{})
+
+	if !tr.IsFullRepaint() {
+		t.Error("FullRepaint with pre-existing dirt should enter fallback mode")
+	}
+	if tr.RegionCount() != 1 {
+		t.Fatalf("region count = %d, want 1 full-repaint region", tr.RegionCount())
+	}
+	if !tr.DirtyRegions()[0].Bounds.ContainsRect(prior) {
+		t.Errorf("full-repaint region %v must contain prior dirty rect %v",
+			tr.DirtyRegions()[0].Bounds, prior)
 	}
 }
 

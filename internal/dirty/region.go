@@ -36,14 +36,22 @@ type Region struct {
 // Usage:
 //  1. Call Reset at frame start.
 //  2. Walk the widget tree with a Collector, which calls MarkDirty for each
-//     widget that needs redraw.
-//  3. Call Optimize to merge overlapping/nearby regions.
+//     widget that needs redraw. Additional MarkDirty calls may interleave.
+//  3. Call Finalize with the window viewport: it merges overlapping/nearby
+//     regions and falls back to one covering full-window region when too
+//     many regions remain.
 //  4. Use DirtyRegions to get the list of areas to repaint, or IsEmpty to
 //     skip the frame entirely.
 type Tracker struct {
 	regions  []Region
 	mergeGap float32
 	maxCount int
+
+	// fullRepaint is true once the frame has fallen back to a full-window
+	// repaint (either explicitly via FullRepaint or via Finalize when the
+	// region count exceeded maxCount). It is frame-scoped state and is
+	// cleared by Reset so a fallback never leaks into the next frame.
+	fullRepaint bool
 }
 
 // NewTracker creates a new dirty region tracker with default settings.
@@ -88,8 +96,18 @@ func NewTrackerWithOptions(opts ...TrackerOption) *Tracker {
 
 // MarkDirty adds a rectangular area as dirty (needs repaint).
 // Empty rectangles are ignored.
+//
+// If the frame has already fallen back to a full-window repaint
+// (see [Tracker.FullRepaint]/[Tracker.Finalize]), the bounds are folded into
+// the single full-repaint region instead of starting a new region. This keeps
+// the containment invariant: every area marked dirty during a frame is
+// contained in some region returned by [Tracker.DirtyRegions].
 func (t *Tracker) MarkDirty(bounds geometry.Rect) {
 	if bounds.IsEmpty() {
+		return
+	}
+	if t.fullRepaint {
+		t.growFullRepaint(bounds)
 		return
 	}
 	t.regions = append(t.regions, Region{Bounds: bounds})
@@ -145,10 +163,13 @@ func (t *Tracker) DirtyRegions() []Region {
 	return t.regions
 }
 
-// Reset clears all dirty regions. Call at the start of each frame.
+// Reset clears all dirty regions and any frame-scoped fallback state.
+// Call at the start of every frame. After Reset the tracker reports IsEmpty
+// until new regions are marked, so a frame with no changes can be skipped.
+// Reuses the backing array to reduce allocations across frames.
 func (t *Tracker) Reset() {
-	// Reuse backing array to reduce allocations across frames.
 	t.regions = t.regions[:0]
+	t.fullRepaint = false
 }
 
 // IsEmpty returns true if no regions are dirty, meaning the frame can be skipped.
@@ -156,12 +177,75 @@ func (t *Tracker) IsEmpty() bool {
 	return len(t.regions) == 0
 }
 
-// FullRepaint marks the entire viewport as dirty.
-// This replaces any existing regions with a single viewport-sized region.
+// IsFullRepaint reports whether this frame has fallen back to a full-window
+// repaint. The state is cleared by [Tracker.Reset].
+func (t *Tracker) IsFullRepaint() bool {
+	return t.fullRepaint
+}
+
+// FullRepaint forces a full-window repaint for this frame.
+//
+// The single resulting region covers viewport and, when called after dirty
+// regions have already been collected, the union of those regions as well.
+// This is what makes the fallback safe: the full-repaint area cannot be
+// smaller than any area marked dirty before the fallback, and later
+// MarkDirty calls extend it further.
+//
+// Subsequent MarkDirty calls do not add separate regions; they enlarge the
+// full-repaint region. The fallback state is frame-scoped and cleared by
+// [Tracker.Reset].
 func (t *Tracker) FullRepaint(viewport geometry.Rect) {
+	// Preserve every region collected so far inside the fallback area.
+	cover := viewport
+	for _, r := range t.regions {
+		cover = cover.Union(r.Bounds)
+	}
 	t.regions = t.regions[:0]
-	if !viewport.IsEmpty() {
-		t.regions = append(t.regions, Region{Bounds: viewport})
+	if cover.IsEmpty() {
+		// Nothing to cover: stay out of fallback mode so IsEmpty-driven
+		// frame skipping still works.
+		t.fullRepaint = false
+		return
+	}
+	t.fullRepaint = true
+	t.regions = append(t.regions, Region{Bounds: cover})
+}
+
+// growFullRepaint extends the single full-repaint region so it still covers
+// bounds. Called from MarkDirty once a frame has fallen back.
+func (t *Tracker) growFullRepaint(bounds geometry.Rect) {
+	if len(t.regions) == 0 {
+		t.regions = append(t.regions, Region{Bounds: bounds})
+		return
+	}
+	t.regions[0].Bounds = t.regions[0].Bounds.Union(bounds)
+}
+
+// Finalize performs end-of-collection processing for the frame: it merges
+// overlapping/nearby regions and, when the merged count still exceeds the
+// configured maximum, falls back to a single full-window repaint.
+//
+// viewport is the window-visible rectangle. On fallback the single region is
+// the union of viewport and every collected region, so it necessarily covers
+// all original dirty areas even if they extend past the viewport. Below the
+// threshold no fallback happens: the optimized partial regions are returned
+// unchanged.
+//
+// Finalize is idempotent. After a fallback, further MarkDirty calls extend
+// the full-repaint region rather than reintroducing small regions.
+func (t *Tracker) Finalize(viewport geometry.Rect) {
+	if t.fullRepaint {
+		// Already in fallback mode this frame: keep the single region but
+		// make sure it still covers the requested viewport.
+		if !viewport.IsEmpty() {
+			t.growFullRepaint(viewport)
+		}
+		return
+	}
+
+	t.Optimize()
+	if len(t.regions) > t.maxCount {
+		t.FullRepaint(viewport)
 	}
 }
 

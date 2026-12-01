@@ -1075,7 +1075,10 @@ func (w *Window) DrawTo(canvas widget.Canvas) bool {
 	// Collect dirty regions (always — for RepaintBoundary Intersects fast path).
 	w.dirtyTracker.Reset()
 	w.dirtyCollector.Collect(w.root)
-	w.dirtyTracker.Optimize()
+	// Merge overlapping regions and fall back to a full-window repaint when
+	// too many remain. The fallback region covers the window viewport plus
+	// every collected region, so no visible change can be lost.
+	w.dirtyTracker.Finalize(w.viewportRect())
 
 	var drawn bool
 	switch w.renderMode {
@@ -1183,7 +1186,7 @@ func (w *Window) drawFrameworkManaged(canvas widget.Canvas) bool {
 
 	// Full repaint on first frame, resize, theme change, SetRoot,
 	// layout change, or when too many dirty regions accumulate.
-	if w.needsFullRepaint || w.dirtyTracker.NeedsFullRepaint() {
+	if w.needsFullRepaint || w.dirtyTracker.IsFullRepaint() {
 		w.drawFullRepaint(canvas)
 	} else {
 		// Level 2: Dirty-region-only repaint.
@@ -1822,7 +1825,18 @@ func (w *Window) CollectDirtyRegions() {
 	for _, cw := range w.OverlayContentWidgets() {
 		w.dirtyCollector.Collect(cw)
 	}
-	w.dirtyTracker.Optimize()
+	w.dirtyTracker.Finalize(w.viewportRect())
+}
+
+// viewportRect returns the window-visible rectangle in the same coordinate
+// space as the ScreenBounds stamped during the Draw pass. The origin is
+// (0,0) because dirty regions are expressed in window-local coordinates.
+func (w *Window) viewportRect() geometry.Rect {
+	size := w.windowSize
+	if size.Width <= 0 || size.Height <= 0 {
+		return geometry.Rect{}
+	}
+	return geometry.NewRect(0, 0, size.Width, size.Height)
 }
 
 // ClearAfterPaint clears dirty flags and frame state after a paint pass.

@@ -58,7 +58,7 @@ func (c *Collector) collect(w widget.Widget) {
 	if vc, ok := w.(interface{ IsViewportClip() bool }); ok && vc.IsViewportClip() { //nolint:nestif // viewport dirty collection with leaf-dirty pattern and debug logging
 		if c.isWidgetDirty(w) {
 			children := w.Children()
-			hasDirty := c.hasDirtyChild(children)
+			hasDirty := c.anySubtreeDirty(children)
 			if collectorDebug {
 				log.Printf("[COLLECTOR] viewport %T dirty, children=%d, hasDirtyChild=%v",
 					w, len(children), hasDirty)
@@ -78,18 +78,17 @@ func (c *Collector) collect(w widget.Widget) {
 	}
 
 	dirty := c.isWidgetDirty(w)
+	children := w.Children()
 
 	if collectorDebug && dirty {
-		children := w.Children()
-		hasDC := c.hasDirtyChild(children)
-		log.Printf("[COLLECT] %T dirty=%v children=%d hasDirtyChild=%v",
-			w, dirty, len(children), hasDC)
+		log.Printf("[COLLECT] %T dirty=%v children=%d hasDirtyDescendant=%v",
+			w, dirty, len(children), c.anySubtreeDirty(children))
 	}
 
-	// Leaf dirty pattern: if widget dirty AND has dirty children,
-	// skip self and report only children (smaller dirty rects).
-	children := w.Children()
-	if dirty && c.hasDirtyChild(children) {
+	// Leaf dirty pattern: if widget is dirty AND any descendant is dirty,
+	// skip self and recurse into children so only the smallest (leaf) dirty
+	// rects are reported — never the parent container's large bounds.
+	if dirty && c.anySubtreeDirty(children) {
 		for _, child := range children {
 			c.collect(child)
 		}
@@ -113,7 +112,12 @@ func (c *Collector) collectViewportChildren(viewport widget.Widget) {
 	}
 	var vpBounds geometry.Rect
 	if sb, ok := viewport.(screenBounder); ok {
+		// ScreenBounds is authoritative: Bounds() is widget-local and stays
+		// at (0,0) even when the viewport sits at a nonzero screen origin,
+		// which would clip child regions at the wrong location.
 		vpBounds = sb.ScreenBounds()
+	} else if b, ok := viewport.(interface{ Bounds() geometry.Rect }); ok {
+		vpBounds = b.Bounds()
 	}
 
 	var collectClipped func(w widget.Widget, depth int)
@@ -123,7 +127,7 @@ func (c *Collector) collectViewportChildren(viewport widget.Widget) {
 		}
 		children := w.Children()
 		if c.isWidgetDirty(w) { //nolint:nestif // clipped dirty collection with leaf-dirty pattern and debug logging
-			hasDirty := c.hasDirtyChild(children)
+			hasDirty := c.anySubtreeDirty(children)
 			if collectorDebug {
 				indent := ""
 				for range depth {
@@ -185,10 +189,34 @@ func (c *Collector) markClippedDirty(w widget.Widget, vpBounds geometry.Rect) {
 	}
 }
 
-// hasDirtyChild checks if any immediate child is dirty.
-func (c *Collector) hasDirtyChild(children []widget.Widget) bool {
+// anySubtreeDirty reports whether any widget in the given subtrees is dirty.
+func (c *Collector) anySubtreeDirty(children []widget.Widget) bool {
 	for _, child := range children {
-		if c.isWidgetDirty(child) {
+		if c.subtreeHasDirty(child) {
+			return true
+		}
+	}
+	return false
+}
+
+// subtreeHasDirty reports whether w or any of its descendants (through any
+// depth) is dirty. Invisible subtrees cannot contribute dirty regions, so
+// they are treated as clean here.
+//
+// The leaf-dirty rule needs the whole subtree rather than just immediate
+// children: if a widget is dirty but only a grandchild is dirty (the
+// intermediate container stayed clean), reporting the widget's own large
+// bounds would overdraw the card/window while the real change is a small
+// leaf rect further down.
+func (c *Collector) subtreeHasDirty(w widget.Widget) bool {
+	if vis, ok := w.(interface{ IsVisible() bool }); ok && !vis.IsVisible() {
+		return false
+	}
+	if c.isWidgetDirty(w) {
+		return true
+	}
+	for _, child := range w.Children() {
+		if c.subtreeHasDirty(child) {
 			return true
 		}
 	}
