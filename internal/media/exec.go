@@ -6,11 +6,37 @@ package media
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"io"
 	"os/exec"
 	"strings"
 )
+
+// ffmpegRunner is the subset of *exec.Cmd the segment transcode uses: an
+// stderr sink and a blocking Run. An indirection rather than *exec.Cmd itself
+// lets tests substitute an in-process runner (see cmdStub) so the whole
+// transcode/validate/retry/cache pipeline is exercisable without a real
+// ffmpeg binary or a PATH-shim script.
+type ffmpegRunner interface {
+	SetStderr(io.Writer)
+	Run() error
+}
+
+// execCmd adapts *exec.Cmd to ffmpegRunner (the concrete type exposes Stderr
+// as a field, not a setter).
+type execCmd struct{ *exec.Cmd }
+
+// SetStderr wires the process's stderr to w (the stderrWatch that recognises
+// ffmpeg's input-truncation markers).
+func (c execCmd) SetStderr(w io.Writer) { c.Stderr = w }
+
+// ffmpegCommand builds the runner for one ffmpeg invocation. Production always
+// uses the real process returned by exec.CommandContext; tests replace it with
+// an in-process fake (the re-exec'd test binary, see segaccept_test.go).
+var ffmpegCommand = func(ctx context.Context, args ...string) ffmpegRunner {
+	return execCmd{exec.CommandContext(ctx, "ffmpeg", args...)}
+}
 
 // ffprobeOutputLimit is the maximum ffprobe stdout this process will buffer
 // before treating a still-growing process as hostile and killing it. ffprobe

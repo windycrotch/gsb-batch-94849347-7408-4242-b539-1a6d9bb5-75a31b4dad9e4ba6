@@ -1649,9 +1649,9 @@ func (m *hlsManager) transcodeSegment(ctx context.Context, s *hlsSession, n int,
 	run := func(enc hwEncoder, preRoll float64, out string) (string, error) {
 		ctx, cancel := context.WithTimeout(dctx, m.cfg.SegmentTimeout)
 		defer cancel()
-		cmd := exec.CommandContext(ctx, "ffmpeg", m.buildSegmentArgs(job, enc, preRoll, out)...)
+		cmd := ffmpegCommand(ctx, m.buildSegmentArgs(job, enc, preRoll, out)...)
 		var watch stderrWatch
-		cmd.Stderr = &watch
+		cmd.SetStderr(&watch)
 		err := cmd.Run()
 		return watch.hit, err
 	}
@@ -1710,14 +1710,23 @@ func (m *hlsManager) transcodeSegment(ctx context.Context, s *hlsSession, n int,
 		}
 		return "", fmt.Errorf("hls: transcode %s: %w", filename, classifySegmentError(ctx, dctx, globalRelay, inputURL, began, err))
 	}
+	// Decide cacheability once, immediately before the install and while
+	// still holding the segment lock (taken above): BeginShutdown may have
+	// run while ffmpeg was encoding or after transcodeChecked's inspect saw
+	// a clean output. A segment cached before shutdown stays in place (it is
+	// served by the cache fast path above and is never re-installed); only a
+	// segment completed afterwards is demoted to a provisional copy. With
+	// persistence on a cached segment would otherwise outlive this process.
 	if reason == "" && m.closing.Load() {
-		// The input may have been cut off under ffmpeg, which can
-		// still exit 0 with a short segment: serve it, don't cache it (with
-		// persistence on, a cached segment would outlive this process).
+		// The input may have been cut off under ffmpeg, which can still
+		// exit 0 with a short segment: serve it, don't cache it.
 		reason = "shutdown in progress"
 	}
 	p, err := s.installSegment(filename, out, reason)
-	if err == nil && reason == "" {
+	if err != nil {
+		return "", err
+	}
+	if reason == "" {
 		// Account the freshly cached segment and trim the session cache
 		// back under its cap (never touching this segment, see
 		// evictSegments).
@@ -1727,7 +1736,7 @@ func (m *hlsManager) transcodeSegment(ctx context.Context, s *hlsSession, n int,
 		}
 		s.evictSegments(m.segmentCacheBytes(s), filename, now)
 	}
-	return p, err
+	return p, nil
 }
 
 // segmentInspector returns the inspect function transcodeChecked runs on
